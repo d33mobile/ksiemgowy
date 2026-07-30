@@ -18,7 +18,10 @@ idempotent and leaves no state behind:
 * ``config.yaml`` - rendered from ``system_test/config/ksiemgowy.yaml.tmpl``,
 * ``expected.json`` - every value the later test phases assert on,
 * ``secrets.env`` - the same credentials in a form both ``run.sh`` and
-  docker compose's ``env_file`` can consume.
+  docker compose's ``env_file`` can consume,
+* ``phase4/`` - an empty directory ``run.sh`` drops the daemon's final state
+  and log into, and which is bind-mounted into the tests container: phase 4
+  has to reason about a *dead* container, which it cannot inspect itself.
 
 The canonical values live in the constants block below; everything else,
 including the two files meant for consumption by other tools, is derived from
@@ -174,6 +177,32 @@ GRAPHITE_METRIC_SUBSCRIBERS = "hakierspejs.finanse.num_subscribers"
 MBANK_FROM = "kontakt@mbank.pl"
 MBANK_SUBJECT = "mBank - powiadomienie e-mail"
 
+# Where docker-compose.yml mounts .tmp/mail-fixtures inside the mail container,
+# i.e. the path run.sh hands to deliver-fixture.sh when phase 4 injects the
+# outgoing notification into the running mailbox.
+FIXTURES_DIR_IN_MAIL_CONTAINER = "/fixtures"
+
+# ------------------------------------------------------------------------
+# The known defect phase 4 pins. See system_test/tests/test_expense.py.
+# ------------------------------------------------------------------------
+
+# What the daemon dies of when it tries to book an expense. Quoted verbatim
+# from a real run; the keyword named is simply the first field of
+# MbankAction.asdict().
+ADD_EXPENSE_SOURCE_LOCATION = "ksiemgowy/models.py:196"
+ADD_EXPENSE_EXCEPTION_LINE = (
+    "TypeError: execute() got an unexpected keyword argument 'sender_acc_no'"
+)
+# The frames the traceback must go through, innermost last. Asserting on them
+# is what stops the phase from passing on some *other* TypeError.
+ADD_EXPENSE_TRACEBACK_FRAMES = [
+    'File "/ksiemgowy/bookkeeping.py", line 119, in check_for_updates',
+    'File "/ksiemgowy/models.py", line 197, in add_expense',
+]
+# ksiemgowy.__main__ registers an atexit handler, so this - not the traceback -
+# is the very last line the dying daemon writes.
+ADD_EXPENSE_LAST_LOG_LINE_FRAGMENT = "Shutting down"
+
 # The date and the operation row of the attachment shipped in the repository.
 # They are rewritten while building the fixtures; the file itself is read-only
 # for us.
@@ -267,9 +296,7 @@ def build_attachment_html(today: str, is_outgoing: bool) -> bytes:
             f"expected exactly one operation row in "
             f"{SOURCE_ATTACHMENT_PATH}, rewrote {substitutions}"
         )
-    html = html.replace(
-        SOURCE_ATTACHMENT_TIME.encode(), OUT_TIME.encode(), 1
-    )
+    html = html.replace(SOURCE_ATTACHMENT_TIME.encode(), OUT_TIME.encode(), 1)
     return html
 
 
@@ -411,15 +438,25 @@ def generate_tls_certificate(tmp_dir: pathlib.Path) -> None:
     key_path.chmod(0o644)
 
 
-def generate_mail_fixtures(tmp_dir: pathlib.Path, today: str) -> None:
-    """Writes the two mBank notifications the test feeds into the mailbox."""
+def generate_mail_fixtures(
+    tmp_dir: pathlib.Path, today: str
+) -> T.Dict[str, str]:
+    """Writes the two mBank notifications the test feeds into the mailbox and
+    returns, per fixture, the key the daemon will remember it by.
+
+    ksiemgowy.bookkeeping.gen_unseen_mbank_emails() dedupes on
+    ``f'{msg["Date"]}_{mail_number}'`` - the Date *header*, not an IMAP UID -
+    and ``mail_number`` is the index of the RFC822 part within one FETCH
+    response, i.e. always 0 here. Phase 4 needs those keys to tell whether the
+    outgoing notification was ever marked as handled."""
     fixtures_dir = tmp_dir / "mail-fixtures"
     fixtures_dir.mkdir()
     fixtures_dir.chmod(0o755)
     now = datetime.datetime.now().astimezone()
-    for name, is_outgoing, offset_minutes in (
-        ("mbank-in.eml", False, 120),
-        ("mbank-out.eml", True, 60),
+    imap_ids = {}
+    for key, name, is_outgoing, offset_minutes in (
+        ("in", "mbank-in.eml", False, 120),
+        ("out", "mbank-out.eml", True, 60),
     ):
         html = build_attachment_html(today, is_outgoing)
         date_header = email_utils.format_datetime(
@@ -429,6 +466,8 @@ def generate_mail_fixtures(tmp_dir: pathlib.Path, today: str) -> None:
             html, f"Powiadomienie e-mail z {today}.htm", date_header
         )
         write_file(fixtures_dir / name, eml, 0o644)
+        imap_ids[key] = f"{date_header}_0"
+    return imap_ids
 
 
 def render_config(tmp_dir: pathlib.Path) -> None:
@@ -466,7 +505,9 @@ def render_config(tmp_dir: pathlib.Path) -> None:
     write_file(tmp_dir / "config.yaml", rendered, 0o644)
 
 
-def build_expected(today: str, now: datetime.datetime) -> T.Dict[str, T.Any]:
+def build_expected(
+    today: str, now: datetime.datetime, imap_ids: T.Dict[str, str]
+) -> T.Dict[str, T.Any]:
     """Builds the dictionary of everything the assertions of the later phases
     need. Only anonymized values are listed for the fields ksiemgowy stores
     anonymized, so that a test comparing them also proves that the
@@ -583,6 +624,22 @@ def build_expected(today: str, now: datetime.datetime) -> T.Dict[str, T.Any]:
         "fixtures": {
             "in": "mail-fixtures/mbank-in.eml",
             "out": "mail-fixtures/mbank-out.eml",
+            # The path run.sh hands to deliver-fixture.sh in phase 4.
+            "out_path_in_mail_container": (
+                f"{FIXTURES_DIR_IN_MAIL_CONTAINER}/mbank-out.eml"
+            ),
+            # What observed_email_ids.imap_id holds once a fixture has been
+            # handled; see generate_mail_fixtures().
+            "in_imap_id": imap_ids["in"],
+            "out_imap_id": imap_ids["out"],
+        },
+        # The defect phase 4 documents: everything an assertion needs to
+        # recognise *this* crash and not merely any crash.
+        "add_expense_bug": {
+            "source_location": ADD_EXPENSE_SOURCE_LOCATION,
+            "exception_line": ADD_EXPENSE_EXCEPTION_LINE,
+            "traceback_frames": ADD_EXPENSE_TRACEBACK_FRAMES,
+            "last_log_line_fragment": ADD_EXPENSE_LAST_LOG_LINE_FRAGMENT,
         },
     }
 
@@ -611,6 +668,13 @@ def build_secrets_env() -> str:
         ("KSIEMGOWY_DUES_FILE_PATH", DUES_FILE_PATH),
         ("KSIEMGOWY_GRAPHITE_HOST", GRAPHITE_HOST),
         ("KSIEMGOWY_GRAPHITE_PORT", str(GRAPHITE_PORT)),
+        # Phase 4 injects this one into the running mailbox with
+        # deliver-fixture.sh; the path is the mail container's view of
+        # .tmp/mail-fixtures.
+        (
+            "KSIEMGOWY_FIXTURE_OUT",
+            f"{FIXTURES_DIR_IN_MAIL_CONTAINER}/mbank-out.eml",
+        ),
         ("POSTGRES_USER", POSTGRES_USER),
         ("POSTGRES_PASSWORD", POSTGRES_PASSWORD),
         ("POSTGRES_DB", POSTGRES_DB),
@@ -641,11 +705,19 @@ def main() -> None:
 
     generate_deploy_key(TMP_DIR)
     generate_tls_certificate(TMP_DIR)
-    generate_mail_fixtures(TMP_DIR, today)
+    imap_ids = generate_mail_fixtures(TMP_DIR, today)
     render_config(TMP_DIR)
+    # Created empty and bind-mounted into the tests container; run.sh fills it
+    # in just before phase 4 with what `docker compose ps` and
+    # `docker compose logs` say about the daemon it has just killed.
+    phase4_dir = TMP_DIR / "phase4"
+    phase4_dir.mkdir()
+    phase4_dir.chmod(0o755)
     write_file(
         TMP_DIR / "expected.json",
-        json.dumps(build_expected(today, now), indent=2, sort_keys=True)
+        json.dumps(
+            build_expected(today, now, imap_ids), indent=2, sort_keys=True
+        )
         + "\n",
         0o644,
     )

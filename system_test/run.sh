@@ -18,6 +18,10 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMPOSE=(docker compose --project-directory "${HERE}"
          -f "${HERE}/docker-compose.yml")
 
+# Where run.sh leaves the evidence phase 4 cannot collect itself; created by
+# prepare_env.py and bind-mounted into the tests container read-only.
+PHASE4_DIR="${HERE}/.tmp/phase4"
+
 # Everything the daemon talks to. Brought up first and waited for, so that the
 # daemon's very first pass already finds a complete environment.
 DEPENDENCIES=(postgres mail gitserver graphite)
@@ -52,12 +56,23 @@ fail() {
     return 1
 }
 
+# Set by the INT/TERM handler. A stack the operator killed on purpose still has
+# to be torn down, but dumping several thousand lines of logs at someone who
+# just pressed Ctrl-C is not helpful, so the dump is suppressed in that case.
+INTERRUPTED=0
+
 # Dumps everything that could explain a failure, then tears the stack down
 # unless the caller asked to keep it.
+#
+# Note what does *not* end up here: phase 4 deliberately kills the daemon (see
+# tests/test_expense.py), so on a run where every phase behaved as expected the
+# stack is torn down with a dead ksiemgowyd container and no dump at all. The
+# dump is keyed on this script's exit status, never on the state of a
+# container.
 cleanup() {
     local status=$?
     set +e
-    if [ "${status}" -ne 0 ]; then
+    if [ "${status}" -ne 0 ] && [ "${INTERRUPTED}" -eq 0 ]; then
         echo >&2
         echo "run.sh: FAILED (exit ${status}); dumping the whole stack" >&2
         echo "run.sh: ---- docker compose ps ----" >&2
@@ -74,7 +89,41 @@ cleanup() {
     fi
     exit "${status}"
 }
-trap cleanup EXIT
+
+# Ctrl-C must not leave half a dozen containers, a volume and a network behind.
+# Exiting from the handler is what gets the EXIT trap - and with it the
+# teardown - to run; 130 is the conventional status for "killed by SIGINT".
+on_interrupt() {
+    INTERRUPTED=1
+    echo >&2
+    echo "run.sh: interrupted, tearing the stack down" >&2
+    exit 130
+}
+
+# Two concurrent runs would share one compose project name, one set of
+# container names and one .tmp directory, and the second one's prepare_env.py
+# would pull the first one's credentials, fixtures and deploy key out from
+# under its running containers. Reusing an existing stack is therefore not on
+# offer either: its containers already have the *previous* run's generated
+# environment mounted, so it could only ever produce a confusing result.
+#
+# Called before the EXIT trap is installed, so that refusing to run can never
+# tear down the stack that is already there.
+ensure_no_stack_is_running() {
+    local existing
+    existing="$("${COMPOSE[@]}" ps -a --format '{{.Service}}' | sort | tr \
+                '\n' ' ')"
+    existing="${existing% }"
+    if [ -n "${existing}" ]; then
+        echo "run.sh: refusing to start." >&2
+        echo "run.sh: The compose project already has containers:" >&2
+        echo "run.sh:   ${existing}" >&2
+        echo "run.sh: Either another run is in progress, or a previous" >&2
+        echo "run.sh: KEEP_UP=1 run is still up. Nothing was touched." >&2
+        echo "run.sh: Tear it down with 'make system-test-clean' first." >&2
+        return 1
+    fi
+}
 
 # Regenerates .tmp/: deploy key, TLS material, mail fixtures, config.yaml,
 # expected.json and secrets.env. Recreated from scratch every run, so the
@@ -194,6 +243,67 @@ run_phase() {
     "${COMPOSE[@]}" run --rm "$@" tests pytest -v "tests/${phase}"
 }
 
+# Phase 4's variant of wait_for_pass: here an exited daemon is not an
+# infrastructure failure but the very outcome under examination.
+#
+# The daemon is fed an outgoing transfer, which ksiemgowy cannot currently book
+# at all - models.KsiemgowyDB.add_expense() dies on SQLAlchemy 2.0 (see
+# tests/test_expense.py). So exactly one of two things must happen: either the
+# daemon completes another pass, which would mean the defect has been fixed
+# since, or it dies, which is today's reality. Both are reported and both let
+# the phase run; only neither happening within the timeout is an error, because
+# that means the stack, not the application, is broken.
+wait_for_pass_or_exit() {
+    local wanted="$1"
+    local deadline seen state
+    deadline=$(($(date +%s) + PASS_TIMEOUT))
+    log "waiting for ${SUT} to complete ${wanted} pass(es) or to exit"
+    while :; do
+        seen="$("${COMPOSE[@]}" logs --no-color "${SUT}" 2>/dev/null \
+                | grep -c -- "${PASS_MARKER}" || true)"
+        if [ "${seen}" -ge "${wanted}" ]; then
+            log "${SUT} completed ${seen} pass(es) and is still alive;" \
+                "the expense apparently got booked - phase 4 will say so"
+            return 0
+        fi
+        state="$(container_state "${SUT}")"
+        case "${state}" in
+        exited | dead)
+            log "${SUT} ${state} after ${seen}/${wanted} pass(es);" \
+                "that is the expected outcome here, phase 4 inspects it"
+            return 0
+            ;;
+        esac
+        if [ "$(date +%s)" -ge "${deadline}" ]; then
+            fail "timed out after ${PASS_TIMEOUT}s: ${SUT} neither completed" \
+                 "${wanted} pass(es) (saw ${seen}) nor exited. That is a" \
+                 "broken environment, not the defect phase 4 looks for."
+        fi
+        sleep "${POLL_INTERVAL}"
+    done
+}
+
+# Injects an extra mBank notification into the mailbox of the running stack,
+# straight into the maildir. Not over SMTP: this simulates the bank sending
+# mail, and the bank does not authenticate to our postfix.
+deliver_fixture() {
+    log "delivering $1 into the test mailbox"
+    "${COMPOSE[@]}" exec -T mail deliver-fixture.sh "$1"
+}
+
+# Hands phase 4 the two things it cannot look up itself: what state the daemon's
+# container ended in, and what the daemon said on its way out. The tests
+# container has no docker socket on purpose, so the evidence is passed as files
+# through a read-only bind mount.
+capture_daemon_evidence() {
+    log "capturing ${SUT}'s final state and log for phase 4"
+    mkdir -p "${PHASE4_DIR}"
+    "${COMPOSE[@]}" ps -a --format json "${SUT}" \
+        > "${PHASE4_DIR}/daemon-ps.json"
+    "${COMPOSE[@]}" logs --no-color --no-log-prefix "${SUT}" \
+        > "${PHASE4_DIR}/daemon.log"
+}
+
 restart_sut() {
     log "restarting ${SUT}"
     "${COMPOSE[@]}" restart "${SUT}"
@@ -248,9 +358,21 @@ run_assertions() {
     banner "phase 3b: running the overdue notifier again changes nothing"
     trigger_overdues "running the overdue notifier for the second time"
     run_phase test_overdues_second_trigger.py
+
+    # Last on purpose: the daemon is expected to die here and stay dead, so no
+    # later phase could run against a live one anyway.
+    banner "phase 4: an outgoing transfer, and the add_expense() defect"
+    deliver_fixture "${KSIEMGOWY_FIXTURE_OUT}"
+    restart_sut
+    wait_for_pass_or_exit 3
+    capture_daemon_evidence
+    run_phase test_expense.py
 }
 
 main() {
+    ensure_no_stack_is_running
+    trap cleanup EXIT
+    trap on_interrupt INT TERM
     prepare_env
     load_secrets
     build_images

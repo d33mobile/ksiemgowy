@@ -131,6 +131,7 @@ services:
       KSIEMGOWY_CONFIG_YAML: /system_test/config.yaml
       KSIEMGOWY_DEPLOY_KEY: /run/secrets/deploy_key
       KSIEMGOWY_GRAPHITE_LOG: /shared/graphite.log
+      KSIEMGOWY_PHASE4_DIR: /system_test/phase4
     volumes:
       # Read-only: a test run must not be able to edit the suite.
       - ./tests:/system_test/tests:ro
@@ -144,6 +145,11 @@ services:
       - ./.tmp/deploy_key:/run/secrets/deploy_key:ro
       # Read-only, because only the carbon sink may append to its log.
       - graphite-shared:/shared:ro
+      # Phase 4 asserts things about a container that is expected to be *dead*
+      # by then. This container has no docker socket - deliberately - so run.sh
+      # writes what `docker compose ps` and `docker compose logs` report about
+      # the daemon in here just before invoking the phase.
+      - ./.tmp/phase4:/system_test/phase4:ro
     # Overridden by run.sh, which names the phase it wants; this is the
     # default so that a bare `docker compose run --rm tests` is useful too.
     command: ["pytest", "-v", "tests/test_first_pass.py"]

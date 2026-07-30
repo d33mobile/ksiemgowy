@@ -528,6 +528,10 @@ def build_secrets_env() -> str:
         ("KSIEMGOWY_MAIL_DOMAIN", MAIL_DOMAIN),
         ("KSIEMGOWY_IMAP_LOGIN", IMAP_LOGIN),
         ("KSIEMGOWY_IMAP_PASSWORD", IMAP_PASSWORD),
+        # The name the mail image's entrypoint reads the mailbox password
+        # from; docker-compose.yml hands this whole file to that container
+        # with env_file, so the password has a single definition.
+        ("MAIL_PASSWORD", IMAP_PASSWORD),
         ("KSIEMGOWY_IMAP_SERVER", IMAP_SERVER),
         ("KSIEMGOWY_IMAP_PORT", str(IMAP_PORT)),
         ("KSIEMGOWY_SMTP_HOST", SMTP_HOST),

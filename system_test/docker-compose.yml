@@ -103,5 +103,44 @@ services:
     # hide that and flood the logs the sync primitive greps.
     restart: "no"
 
+  # The assertions. Deliberately not a part of the stack: nothing depends on
+  # it, and the profile keeps even an argument-less `docker compose up` from
+  # starting it. run.sh invokes it as a one-shot
+  # `docker compose run --rm tests pytest ...` once the daemon has completed a
+  # pass, and its exit code is the test result.
+  tests:
+    build:
+      context: ./images/tests
+    profiles:
+      - tests
+    # The same credentials the rest of the stack was configured with, so that
+    # a test never has to spell one out a second time.
+    env_file:
+      - path: ./.tmp/secrets.env
+        required: false
+    # Where the mounts below can be found; conftest.py reads these rather than
+    # hardcoding container paths.
+    environment:
+      KSIEMGOWY_EXPECTED_JSON: /system_test/expected.json
+      KSIEMGOWY_CONFIG_YAML: /system_test/config.yaml
+      KSIEMGOWY_DEPLOY_KEY: /run/secrets/deploy_key
+      KSIEMGOWY_GRAPHITE_LOG: /shared/graphite.log
+    volumes:
+      # Read-only: a test run must not be able to edit the suite.
+      - ./tests:/system_test/tests:ro
+      # What prepare_env.py computed, and the configuration the daemon itself
+      # is running with - the two sources every assertion draws its inputs
+      # from.
+      - ./.tmp/expected.json:/system_test/expected.json:ro
+      - ./.tmp/config.yaml:/system_test/config.yaml:ro
+      # Mode 0600 on the host: the git assertions clone the bare repository
+      # over SSH with the daemon's own deploy key.
+      - ./.tmp/deploy_key:/run/secrets/deploy_key:ro
+      # Read-only, because only the carbon sink may append to its log.
+      - graphite-shared:/shared:ro
+    # Overridden by run.sh, which names the phase it wants; this is the
+    # default so that a bare `docker compose run --rm tests` is useful too.
+    command: ["pytest", "-v", "tests/test_first_pass.py"]
+
 volumes:
   graphite-shared:

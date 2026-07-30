@@ -75,9 +75,12 @@ prepare_env() {
     python3 "${HERE}/tools/prepare_env.py"
 }
 
+# --profile tests, because the tests service sits in that profile so that a
+# stray `docker compose up` cannot start it - and a service in an inactive
+# profile is invisible to `build` as well. `run` enables it by itself.
 build_images() {
     log "building images"
-    "${COMPOSE[@]}" build
+    "${COMPOSE[@]}" --profile tests build
 }
 
 # The state docker reports for a service's container: "running", "exited", ...
@@ -159,11 +162,21 @@ wait_for_pass() {
     done
 }
 
-# Placeholder for the assertions. Chunk C7 replaces this with the pytest suite
-# running in its own container; until then, completing a pass without dying is
-# the whole test.
+# The assertions themselves: a one-shot pytest container on the same network,
+# looking at the very services the daemon has just been talking to. `run --rm`
+# so that nothing of it survives the run, and no `-T`/detach games: pytest's
+# output is the test report and belongs on this script's stdout. The exit code
+# is propagated by `set -e`, which sends us into the EXIT trap that dumps the
+# logs and tears the stack down.
+run_phase() {
+    local phase="$1"
+    log "running ${phase}"
+    "${COMPOSE[@]}" run --rm tests pytest -v "tests/${phase}"
+}
+
 run_assertions() {
     wait_for_pass 1
+    run_phase test_first_pass.py
 }
 
 main() {

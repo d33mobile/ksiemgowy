@@ -1,0 +1,14 @@
+# Extra postfix master.cf service for the ksiemgowy system test.
+#
+# Appended to Debian's /etc/postfix/master.cf at image build time. It enables
+# the submissions/smtps port, because ksiemgowy connects with
+# smtplib.SMTP_SSL("smtp.gmail.com", 465), i.e. implicit TLS - hence
+# smtpd_tls_wrappermode.
+#
+# chroot is explicitly "n": a chrooted smtpd could not read /tls/server.crt.
+#
+# service   type  private unpriv  chroot  wakeup  maxproc command + args
+smtps       inet  n       -       n       -       -       smtpd
+  -o syslog_name=postfix/smtps
+  -o smtpd_tls_wrappermode=yes
+  -o smtpd_sasl_auth_enable=yes

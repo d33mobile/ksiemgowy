@@ -1,0 +1,58 @@
+# Postfix main.cf settings for the ksiemgowy system test.
+#
+# Appended to Debian's /etc/postfix/main.cf at image build time rather than
+# replacing it: postfix uses the *last* definition of a parameter, so this
+# fragment overrides the packaged defaults while keeping the ones we do not
+# care about (alias maps, compatibility level, queue tuning, ...).
+
+myhostname = mail.ksiemgowy.test
+mydomain = ksiemgowy.test
+myorigin = $mydomain
+
+# smtp.gmail.com is here because ksiemgowy hardcodes that hostname in
+# config.MailConfig.smtp_login; the compose network gives this container a
+# matching alias. Mail the daemon sends must be accepted as *local* so that
+# it lands back in the same maildir the test then reads over IMAP.
+mydestination = $myhostname, ksiemgowy.test, mail.ksiemgowy.test,
+    smtp.gmail.com, localhost, localhost.localdomain
+
+# Deliberately NOT the docker subnet: the point of this container is to prove
+# that the application really authenticates, so no client may be trusted
+# merely for being on the network.
+mynetworks = 127.0.0.0/8, [::1]/128
+
+inet_interfaces = all
+inet_protocols = ipv4
+
+# Matches dovecot's mail_location = maildir:~/Maildir.
+home_mailbox = Maildir/
+
+# Same self-signed material dovecot uses, mounted read-only at /tls.
+smtpd_tls_cert_file = /tls/server.crt
+smtpd_tls_key_file = /tls/server.key
+smtpd_tls_security_level = may
+smtpd_tls_auth_only = no
+
+# SASL is delegated to dovecot over the unix socket dovecot creates in the
+# queue directory; one passdb for both protocols.
+smtpd_sasl_type = dovecot
+smtpd_sasl_path = private/auth
+smtpd_sasl_security_options = noanonymous
+smtpd_sasl_local_domain =
+broken_sasl_auth_clients = yes
+
+# Authenticate or go away - this is what makes the "unauthenticated send is
+# rejected" assertion meaningful.
+smtpd_relay_restrictions = permit_sasl_authenticated, reject
+smtpd_recipient_restrictions = permit_sasl_authenticated, reject
+
+# postlogd(8) instead of syslog: the image has no rsyslog, and there is no
+# /dev/log to write to.
+#
+# Not /dev/stdout, even though postfix accepts it: master(8) reopens its own
+# standard descriptors on /dev/null before forking postlogd, so /dev/stdout
+# (a symlink to /proc/self/fd/1) resolves to /dev/null inside postlogd and
+# every mail log line is silently discarded. Verified on postfix 3.7.11
+# (bookworm), with both `postfix start` and `postfix start-fg`. The entrypoint
+# therefore tails this file into the container's stdout instead.
+maillog_file = /var/log/maillog

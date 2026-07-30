@@ -1,0 +1,52 @@
+# Configuration template for the ksiemgowy system test.
+#
+# Rendered into system_test/.tmp/config.yaml by
+# system_test/tools/prepare_env.py, which substitutes every doubly-braced
+# placeholder below with a value from its constants block. Modelled on
+# docs/example_config.yaml.
+#
+# The rendered file is bind-mounted over /etc/ksiemgowy/config.yaml in the
+# ksiemgowyd container and is read by the application's own
+# ksiemgowy.config.load_config().
+DEPLOY_KEY_PATH: "{{ DEPLOY_KEY_PATH }}"
+HOMEPAGE_GIT_REPO_URL: "{{ HOMEPAGE_GIT_REPO_URL }}"
+DUES_FILE_PATH: "{{ DUES_FILE_PATH }}"
+DATABASE_URI: "{{ DATABASE_URI }}"
+MBANK_ANONYMIZATION_KEY: "{{ MBANK_ANONYMIZATION_KEY }}"
+SEND_MAIL: true
+GRAPHITE_HOST: "{{ GRAPHITE_HOST }}"
+GRAPHITE_PORT: {{ GRAPHITE_PORT }}
+ACCOUNTS:
+    - IMAP_LOGIN: "{{ IMAP_LOGIN }}"
+      IMAP_SERVER: "{{ IMAP_SERVER }}"
+      IMAP_PASSWORD: "{{ IMAP_PASSWORD }}"
+      IMAP_FILTER: '{{ IMAP_FILTER }}'
+      ACC_NO: "{{ ACC_NO }}"
+REPORT_BUILDER:
+    # FIRST is deliberately later than LAST, exactly like in
+    # docs/example_config.yaml: the monthly rrule in
+    # current_report_builder.apply_d33tah_dues then yields nothing, so the
+    # generated report contains only what the daemon really observed.
+    FIRST_200PLN_D33TAH_DUE_DATE: "{{ FIRST_200PLN_D33TAH_DUE_DATE }}"
+    LAST_200PLN_D33TAH_DUE_DATE: "{{ LAST_200PLN_D33TAH_DUE_DATE }}"
+    EXTRA_MONTHLY_RESERVATIONS_STARTED_DATE: "{{ EXTRA_MONTHLY_RESERVATIONS_STARTED_DATE }}"
+
+    # Keyed by the *anonymized* account number, i.e.
+    # sha256(acc_no + MBANK_ANONYMIZATION_KEY), because
+    # apply_positive_transfers() looks the label up by
+    # action.recipient_acc_no and apply_expenses() by action.sender_acc_no,
+    # and by then the action has already been anonymized. Both the incoming
+    # and the outgoing fixture transfer touch our own account (as the
+    # recipient and as the sender respectively), so a single entry covers
+    # both directions.
+    ACCOUNT_LABELS:
+        "{{ ANONYMIZED_ACC_NO }}": "{{ ACCOUNT_LABEL }}"
+    # Empty on purpose: apply_global_corrections() raises RuntimeError for
+    # any label that is not already present in the computed balances.
+    CORRECTIONS_BY_LABEL: {}
+    MONTHLY_INCOME_CORRECTIONS: {}
+    MONTHLY_EXPENSE_CORRECTIONS: {}
+    CATEGORIES:
+        "{{ EXPENSE_CATEGORY }}":
+            recipient_acc_no: "{{ ANONYMIZED_COUNTERPARTY_ACC_NO }}"
+            amount_pln: {{ EXPENSE_AMOUNT_PLN }}

@@ -101,13 +101,19 @@ def test_the_sending_account_is_blind_copied(
 def test_the_next_reminder_is_postponed(
     overdue_member_row: T.Callable[[], T.Dict[str, T.Any]],
     postponement_window: T.Callable[[], T.Tuple[T.Any, T.Any]],
+    record_observation: T.Callable[[str, str], None],
 ) -> None:
     """Proves the postponement really persisted to the real database.
 
     Without it the daemon would remind the same member on every run of the
     notifier. models.KsiemgowyDB.postpone_next_notification() pushes
     notify_overdue_no_earlier_than three days and five hours into the
-    future."""
+    future.
+
+    The observed value is also recorded for phase 3b, which asserts that the
+    second run of the notifier left the column at exactly this moment. Phase 3b
+    cannot recompute it: a window derived from *its* idea of now would happily
+    accept a column that was cleared and written afresh in between."""
     row = overdue_member_row()
     postponed_to = row["notify_overdue_no_earlier_than"]
 
@@ -121,4 +127,8 @@ def test_the_next_reminder_is_postponed(
     assert lower < postponed_to < upper, (
         f"notify_overdue_no_earlier_than should have moved into the future, "
         f"to a moment between {lower} and {upper}; it is {postponed_to}"
+    )
+
+    record_observation(
+        "notify_overdue_no_earlier_than", postponed_to.isoformat()
     )

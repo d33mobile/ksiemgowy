@@ -42,14 +42,21 @@ def test_no_second_reminder_is_sent(
 
 def test_the_postponement_is_not_applied_twice(
     overdue_member_row: T.Callable[[], T.Dict[str, T.Any]],
-    postponement_window: T.Callable[[], T.Tuple[T.Any, T.Any]],
+    observed_postponement: str,
 ) -> None:
     """Proves the second run did not even touch the member's row.
 
-    postpone_next_notification() adds its three days and five hours to the
-    *existing* value rather than to the current time, so a second reminder
-    would leave a moment roughly twice as far in the future - which is exactly
-    what the upper bound of the window rules out."""
+    The comparison is against the exact timestamp *phase 3a read out of this
+    very column*, handed over by run.sh - not against a window recomputed from
+    the current time. That distinction is the whole assertion. A window
+    anchored on now accepts anything roughly three days and five hours out, so
+    it cannot tell "untouched since 3a" from "cleared and postponed again a
+    moment ago" - and the latter is precisely what a broken suppression looks
+    like, because postpone_next_notification() adds its interval to
+    ``datetime.now()`` whenever the column is NULL. Requiring the timestamp to
+    be unchanged to the microsecond leaves the second run nowhere to hide: any
+    write at all, whether it lands further out or right back where it was,
+    changes the value."""
     row = overdue_member_row()
     postponed_to = row["notify_overdue_no_earlier_than"]
 
@@ -58,10 +65,10 @@ def test_the_postponement_is_not_applied_twice(
         "notifier; the postponement phase 3a observed has been lost"
     )
 
-    lower, upper = postponement_window()
-    assert lower < postponed_to < upper, (
-        f"after two runs of the notifier the member should still be "
-        f"postponed exactly once, i.e. to a moment between {lower} and "
-        f"{upper}; it is {postponed_to}. Roughly twice as far out would mean "
-        f"the second run sent a reminder too"
+    assert postponed_to.isoformat() == observed_postponement, (
+        f"the second run of the notifier must leave "
+        f"notify_overdue_no_earlier_than exactly as phase 3a found it, "
+        f"{observed_postponement}; it now reads {postponed_to.isoformat()}. "
+        f"A different value means the row was written again, i.e. the member "
+        f"was reminded a second time"
     )

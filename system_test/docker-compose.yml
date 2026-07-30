@@ -132,6 +132,11 @@ services:
       KSIEMGOWY_DEPLOY_KEY: /run/secrets/deploy_key
       KSIEMGOWY_GRAPHITE_LOG: /shared/graphite.log
       KSIEMGOWY_PHASE4_DIR: /system_test/phase4
+      KSIEMGOWY_OBSERVATIONS_DIR: /system_test/observations
+      # How long conftest.py's poll_until waits before failing. Empty unless
+      # the caller exported it, and conftest.py falls back to its own default
+      # then; the ":-" keeps compose from warning about an unset variable.
+      KSIEMGOWY_POLL_TIMEOUT_S: "${KSIEMGOWY_POLL_TIMEOUT_S:-}"
     volumes:
       # Read-only: a test run must not be able to edit the suite.
       - ./tests:/system_test/tests:ro
@@ -150,6 +155,12 @@ services:
       # writes what `docker compose ps` and `docker compose logs` report about
       # the daemon in here just before invoking the phase.
       - ./.tmp/phase4:/system_test/phase4:ro
+      # The one writable mount, and deliberately so: a phase leaves a value it
+      # observed in here for run.sh to read and pass on to a later phase, which
+      # is a container of its own with no memory of what came before. Phase 3a
+      # records notify_overdue_no_earlier_than this way and phase 3b asserts
+      # the second run of the notifier left the column at exactly that value.
+      - ./.tmp/observations:/system_test/observations
     # Overridden by run.sh, which names the phase it wants; this is the
     # default so that a bare `docker compose run --rm tests` is useful too.
     command: ["pytest", "-v", "tests/test_first_pass.py"]

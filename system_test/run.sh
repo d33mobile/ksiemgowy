@@ -9,8 +9,17 @@
 # everything down again. The exit code is the test result.
 #
 # Environment:
-#   KEEP_UP=1   leave the stack running after the test instead of tearing it
-#               down, so that a human can poke at it.
+#   KEEP_UP=1        leave the stack running after the test instead of tearing
+#                    it down, so that a human can poke at it.
+#   HEALTH_TIMEOUT   seconds to wait for the dependencies to report healthy.
+#   PASS_TIMEOUT     seconds to wait for a pass of the daemon (or, in phase 4,
+#                    for it to die).
+#   KSIEMGOWY_POLL_TIMEOUT_S
+#                    seconds a single assertion waits for something the daemon
+#                    does asynchronously; forwarded into the tests container by
+#                    docker-compose.yml and consumed by tests/conftest.py.
+# The three timeouts default to the values below and every one of them - the
+# effective value and the default - is logged at startup.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,6 +30,11 @@ COMPOSE=(docker compose --project-directory "${HERE}"
 # Where run.sh leaves the evidence phase 4 cannot collect itself; created by
 # prepare_env.py and bind-mounted into the tests container read-only.
 PHASE4_DIR="${HERE}/.tmp/phase4"
+
+# The other direction: where a phase leaves a value it observed for a later
+# phase, which is a container of its own and remembers nothing. Also created by
+# prepare_env.py, and the one mount the tests container may write to.
+OBSERVATIONS_DIR="${HERE}/.tmp/observations"
 
 # Everything the daemon talks to. Brought up first and waited for, so that the
 # daemon's very first pass already finds a complete environment.
@@ -33,10 +47,21 @@ SUT=ksiemgowyd
 PASS_MARKER="maybe_update_dues: done"
 
 # Seconds. Generous enough for a cold start on a loaded machine, short enough
-# that a wedged run does not hang a CI job forever.
-HEALTH_TIMEOUT=180
-PASS_TIMEOUT=180
+# that a wedged run does not hang a CI job forever. Overridable from the
+# environment - a slower machine may need more, and deliberately breaking
+# something is much quicker to watch with less; log_timeouts() prints what is
+# actually in force.
+DEFAULT_HEALTH_TIMEOUT=180
+DEFAULT_PASS_TIMEOUT=180
+HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-${DEFAULT_HEALTH_TIMEOUT}}"
+PASS_TIMEOUT="${PASS_TIMEOUT:-${DEFAULT_PASS_TIMEOUT}}"
 POLL_INTERVAL=1
+
+# Forwarded into the tests container by docker-compose.yml, which needs it in
+# the environment rather than merely in this shell. Empty unless the caller
+# set it; tests/conftest.py then applies its own default, which it reports in
+# pytest's header.
+export KSIEMGOWY_POLL_TIMEOUT_S="${KSIEMGOWY_POLL_TIMEOUT_S:-}"
 
 log() {
     echo "run.sh: $*"
@@ -54,6 +79,19 @@ banner() {
 fail() {
     echo "run.sh: $*" >&2
     return 1
+}
+
+# A timeout that was quietly overridden turns a report into a riddle: "timed
+# out after 5s" reads like a broken stack unless the log also says that 5 s is
+# what this run asked for. So every knob is printed with its default, whether
+# or not it was touched.
+log_timeouts() {
+    log "HEALTH_TIMEOUT=${HEALTH_TIMEOUT}s" \
+        "(default ${DEFAULT_HEALTH_TIMEOUT}s)"
+    log "PASS_TIMEOUT=${PASS_TIMEOUT}s (default ${DEFAULT_PASS_TIMEOUT}s)"
+    log "KSIEMGOWY_POLL_TIMEOUT_S=${KSIEMGOWY_POLL_TIMEOUT_S:-<unset>}" \
+        "(unset means tests/conftest.py's own default, which it prints in" \
+        "pytest's header)"
 }
 
 # Set by the INT/TERM handler. A stack the operator killed on purpose still has
@@ -304,6 +342,20 @@ capture_daemon_evidence() {
         > "${PHASE4_DIR}/daemon.log"
 }
 
+# Reads back a value the phase that has just run recorded for a later one (see
+# tests/conftest.py's record_observation). Empty or missing is a hard error:
+# passing an empty string on would turn a later phase's assertion into a
+# comparison against nothing at all.
+read_observation() {
+    local name="$1" path
+    path="${OBSERVATIONS_DIR}/${name}"
+    if [ ! -s "${path}" ]; then
+        fail "expected ${path} to have been written by the phase that just" \
+             "ran; without it the next phase has nothing to compare against"
+    fi
+    cat "${path}"
+}
+
 restart_sut() {
     log "restarting ${SUT}"
     "${COMPOSE[@]}" restart "${SUT}"
@@ -337,7 +389,7 @@ trigger_overdues() {
 # into the EXIT trap, which dumps every service's log and tears the stack down,
 # so a later phase never runs against a world an earlier one already broke.
 run_assertions() {
-    local head_before_restart
+    local head_before_restart postponed_to
 
     banner "phase 1: the daemon's first pass"
     wait_for_pass 1
@@ -354,10 +406,18 @@ run_assertions() {
     banner "phase 3a: overdue reminder over real SMTP"
     trigger_overdues "running the overdue notifier for the first time"
     run_phase test_overdues.py
+    # What phase 3a actually saw in the database, not what phase 3b could
+    # work out for itself: a window recomputed from 3b's idea of now would
+    # accept a column that had been cleared and postponed again in between,
+    # which is exactly the failure the phase exists to catch.
+    postponed_to="$(read_observation notify_overdue_no_earlier_than)"
+    log "notify_overdue_no_earlier_than as phase 3a observed it:" \
+        "${postponed_to}"
 
     banner "phase 3b: running the overdue notifier again changes nothing"
     trigger_overdues "running the overdue notifier for the second time"
-    run_phase test_overdues_second_trigger.py
+    run_phase test_overdues_second_trigger.py \
+        -e "KSIEMGOWY_POSTPONED_TO=${postponed_to}"
 
     # Last on purpose: the daemon is expected to die here and stay dead, so no
     # later phase could run against a live one anyway.
@@ -370,6 +430,7 @@ run_assertions() {
 }
 
 main() {
+    log_timeouts
     ensure_no_stack_is_running
     trap cleanup EXIT
     trap on_interrupt INT TERM

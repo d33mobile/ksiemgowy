@@ -45,8 +45,26 @@ import yaml
 # How long a fixture waits for something the daemon does asynchronously (mail
 # delivery through postfix, the carbon sink writing its log). Long enough for a
 # loaded machine, short enough that a broken run reports rather than hangs.
-DEFAULT_TIMEOUT_S = 60.0
+#
+# Overridable with KSIEMGOWY_POLL_TIMEOUT_S (seconds), which run.sh forwards
+# into this container through docker-compose.yml. The effective value and the
+# default are printed in pytest's header on every run, so a report can never be
+# read without knowing how patient the run was.
+DEFAULT_POLL_TIMEOUT_S = 60.0
+POLL_TIMEOUT_ENV_VAR = "KSIEMGOWY_POLL_TIMEOUT_S"
+DEFAULT_TIMEOUT_S = float(
+    os.environ.get(POLL_TIMEOUT_ENV_VAR) or DEFAULT_POLL_TIMEOUT_S
+)
 POLL_INTERVAL_S = 0.5
+
+
+def pytest_report_header() -> str:
+    """Reports the one knob this suite has, next to pytest's own header."""
+    return (
+        f"poll_until timeout: {DEFAULT_TIMEOUT_S:g}s (default "
+        f"{DEFAULT_POLL_TIMEOUT_S:g}s, override with {POLL_TIMEOUT_ENV_VAR})"
+    )
+
 
 # A single carbon plaintext line: "metric value timestamp".
 GraphiteLine = collections.namedtuple(
@@ -91,6 +109,50 @@ def poll_until(
                 f"{description}{detail}"
             )
         time.sleep(POLL_INTERVAL_S)
+
+
+# --------------------------------------------------------------------------
+# Handing an observation from one phase to the next
+# --------------------------------------------------------------------------
+#
+# Every phase runs in its own throwaway container and remembers nothing, so a
+# later phase can only compare against what an earlier one saw if the value
+# travels through run.sh: the earlier phase writes it into the observations
+# directory (the one writable mount this container has), run.sh reads the file
+# and passes the value to the later phase's container as an environment
+# variable. That is the same route KSIEMGOWY_PRE_RESTART_HEAD takes in phase 2,
+# except that there it is run.sh itself that makes the observation.
+
+
+@pytest.fixture(scope="session")
+def record_observation() -> T.Callable[[str, str], None]:
+    """Returns a helper that persists a value this phase observed, under the
+    given name, for run.sh to hand to a later phase."""
+
+    def _record(name: str, value: str) -> None:
+        directory = _env_path("KSIEMGOWY_OBSERVATIONS_DIR")
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / name).write_text(value, encoding="utf-8")
+
+    return _record
+
+
+@pytest.fixture(scope="session")
+def observed_postponement() -> str:
+    """The ``notify_overdue_no_earlier_than`` value phase 3a read out of the
+    database, as phase 3a itself rendered it (``datetime.isoformat()``).
+
+    Handed to this container by run.sh. Missing means the phase was started by
+    hand rather than by run.sh, which is worth saying plainly - the alternative
+    is an assertion that compares against an empty string."""
+    value = os.environ.get("KSIEMGOWY_POSTPONED_TO")
+    if not value:
+        raise RuntimeError(
+            "KSIEMGOWY_POSTPONED_TO is not set; run.sh is supposed to read "
+            "the value phase 3a recorded and pass it to this phase with "
+            "`docker compose run -e KSIEMGOWY_POSTPONED_TO=...`"
+        )
+    return value
 
 
 # --------------------------------------------------------------------------

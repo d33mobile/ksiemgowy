@@ -10,7 +10,7 @@ and calls ``models.KsiemgowyDB.add_expense()``, whose result
 It does not work. ``add_expense()`` passes the row to
 ``connection.execute(insert(), **row)``; SQLAlchemy 1.x took bound parameters
 as keyword arguments, SQLAlchemy 2.0 does not, and the daemon dies with a
-``TypeError`` mid-pass. ``add_positive_transfer()``, two lines above, already
+``TypeError`` mid-pass. ``add_positive_transfer()``, seven lines above, already
 passes the same dict positionally and is therefore fine - which is exactly why
 no other phase ever notices, and why the repository's unit tests do not either:
 nothing in ``test/`` ever calls ``add_expense()``.
@@ -47,8 +47,9 @@ import pytest
 # What pytest prints next to an unexpected pass. It has to be enough for
 # somebody who has never opened this file to know what to do.
 XFAIL_REASON = (
-    "known defect: ksiemgowy/models.py:196 (KsiemgowyDB.add_expense) calls "
-    "connection.execute(self.bank_actions.insert(), **bank_action.asdict()); "
+    "known defect: ksiemgowy/models.py:197-199 (KsiemgowyDB.add_expense) "
+    "calls connection.execute(self.bank_actions.insert(), "
+    "**bank_action.asdict()) - the offending ** is on line 198; "
     "SQLAlchemy 2.0 removed execute()'s **kwargs form of passing bound "
     'parameters, so the daemon dies with "TypeError: execute() got an '
     "unexpected keyword argument 'sender_acc_no'\" instead of booking the "

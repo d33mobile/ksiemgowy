@@ -57,7 +57,7 @@ network, **no published host ports** - the stack only ever talks to itself.
 | `postgres` | `postgres:15-alpine` | **Real**, unmodified upstream image. PostgreSQL is the flavour production uses (cf. `ksiemgowy/views_postgres.sql`). |
 | `mail` | **Dovecot 2.3.19.1** on IMAPS 993 and **Postfix 3.7.11** on SMTPS 465, stock Debian packages | **Real off-the-shelf daemons.** Only the configuration is ours. Postfix authenticates against dovecot's SASL socket, and delivers to the very maildir dovecot serves, so the whole SMTP → delivery → IMAP round trip is observable. |
 | `gitserver` | **OpenSSH `sshd`** + **`git`**, stock Debian packages, one bare repository under `/srv/git` | **Real.** Public-key-only sshd, a real `git-upload-pack`/`git-receive-pack` over a real SSH connection. Nothing is stubbed. |
-| `graphite` | ~100 lines of stdlib Python implementing the carbon **plaintext** protocol and appending every line it receives to a log | **Purpose-built stub - be honest about this one.** It is *not* Graphite: no whisper files, no graphite-web, no aggregation, no retention. It is a faithful implementation of the one thing the application uses (`metric value timestamp\n` on a TCP socket, one connection per metric) and a recorder for what arrived. That is the entire protocol under test; a full Graphite would add nothing but minutes of startup. |
+| `graphite` | ~170 lines of stdlib Python implementing the carbon **plaintext** protocol and appending every line it receives to a log | **Purpose-built stub - be honest about this one.** It is *not* Graphite: no whisper files, no graphite-web, no aggregation, no retention. It is a faithful implementation of the one thing the application uses (`metric value timestamp\n` on a TCP socket, one connection per metric) and a recorder for what arrived. That is the entire protocol under test; a full Graphite would add nothing but minutes of startup. |
 | `ksiemgowyd` | The system under test | The image mirrors the production `Dockerfile` line for line and is built with the **repository root** as its context, so it really is built from the repository's own `requirements.txt` and `ksiemgowy/` package. Three deviations, each documented in `images/ksiemgowyd/Dockerfile`: `FROM python:3.8` (see the known bugs below), no `ADD ./config.yaml` (bind-mounted at runtime instead), and `psycopg2-binary` on top of `requirements.txt`. The `ENTRYPOINT ["python", "-m", "ksiemgowy"]` is untouched - the real daemon runs. |
 | `tests` | `python:3.11-slim` + pytest, psycopg2, PyYAML, git, openssh-client | The assertions. Not part of the stack: nothing depends on it, it sits in the `tests` compose profile so even a stray `docker compose up` cannot start it, and `run.sh` invokes it once per phase as `docker compose run --rm`. |
 
@@ -99,14 +99,34 @@ code changed.
 one pytest file, so no state leaks between phases. The sync primitive is
 `wait_for_pass N`: poll the daemon's log until `maybe_update_dues: done` - the
 marker that ends a full cycle - has appeared N times, bailing out early if the
-container died. Bounded (180 s); never a blind `sleep`.
+container died. Bounded (180 s by default, see *Timeouts* below); never a blind
+`sleep`.
 
 | Phase | File | What it proves |
 |---|---|---|
 | 1 | `tests/test_first_pass.py` | One full pass really happened, end to end: `bank_actions` holds the booked transfer with every sensitive field **anonymized** (and no plaintext account number anywhere in the row); the confirmation e-mail is fetched back over IMAPS, having been sent over SMTPS with SASL AUTH; a fresh `git clone` over SSH shows exactly one new commit, authored by `ksiemgowy <d33tah+ksiemgowy@gmail.com>`, whose `_data/dues.yml` carries the right totals; and the carbon endpoint received both metrics. |
 | 2 | `tests/test_second_pass.py` | Idempotency across a restart. The notification is still sitting in the mailbox - ksiemgowy never deletes mail - so the restarted daemon sees it again. It must not book it twice, must not send a second confirmation, and must not push a second commit. The git server's `HEAD` is captured before the restart and compared byte for byte. |
-| 3a / 3b | `tests/test_overdues.py`, `tests/test_overdues_second_trigger.py` | The overdue reminder over real SMTP. `tools/trigger_overdues.py` seeds a member with a 40-day-old payment and calls the real `ksiemgowy.overdues.notify_about_overdues()` inside the daemon's container. 3a asserts the reminder was delivered to the member's own address, with the right account number and a Polish body that survived the UTF-8 round trip, and that `notify_overdue_no_earlier_than` moved into the expected window. 3b runs the trigger a second time and asserts nothing more was sent and the postponement was not applied twice. |
+| 3a / 3b | `tests/test_overdues.py`, `tests/test_overdues_second_trigger.py` | The overdue reminder over real SMTP. `tools/trigger_overdues.py` seeds a member with a 40-day-old payment and calls the real `ksiemgowy.overdues.notify_about_overdues()` inside the daemon's container. 3a asserts the reminder was delivered to the member's own address, with the right account number and a Polish body that survived the UTF-8 round trip, and that `notify_overdue_no_earlier_than` moved into the expected window. 3b runs the trigger a second time and asserts nothing more was sent and that the column still holds, to the microsecond, the timestamp 3a recorded - not merely a plausible one, see below. |
 | 4 | `tests/test_expense.py` | What happens when money *leaves* the account - and it is not good. See below. |
+
+### How one phase tells the next one what it saw
+
+Each phase is its own container and remembers nothing, so anything a later
+phase has to compare against has to travel through `run.sh` and come back in as
+an environment variable. Two assertions depend on that, and both are stronger
+for it than a recomputed expectation could be:
+
+* phase 2 gets `KSIEMGOWY_PRE_RESTART_HEAD`, the git server's `HEAD` as `run.sh`
+  read it *before* restarting the daemon;
+* phase 3b gets `KSIEMGOWY_POSTPONED_TO`, the `notify_overdue_no_earlier_than`
+  timestamp *phase 3a itself read out of the database*. Phase 3a writes it into
+  `.tmp/observations/` - the only mount the tests container may write to -
+  and `run.sh` passes it on. The point is that phase 3b must not recompute the
+  expected value from its own idea of "now": such a window accepts anything
+  roughly three days and five hours out, and would therefore pass just as
+  happily if the column had been cleared and postponed all over again in
+  between. Demanding the exact timestamp back leaves the second run nowhere to
+  hide.
 
 ### Phase 4 is different: it documents a defect
 
@@ -218,10 +238,36 @@ scratch on every run, deleted by `make system-test-clean`):
 | `tls/server.{crt,key}` | what dovecot and postfix present |
 | `mail-fixtures/*.eml` | the two mBank notifications |
 | `phase4/` | the daemon's final state and log, captured for phase 4 |
+| `observations/` | what one phase saw and the next one is handed (see above) |
 
 Inside the containers the daemon runs its own `python -m ksiemgowy`; the
 `ksiemgowy` package lives at `/ksiemgowy` and the config at
 `/etc/ksiemgowy/config.yaml`.
+
+### Timeouts
+
+Every wait in the suite is bounded and every bound can be overridden from the
+environment. The defaults are the values below; `run.sh` logs all three at
+startup and pytest reports the third one in its header, so a report never
+leaves you guessing how patient the run was:
+
+| Variable | Default | What it bounds |
+|---|---|---|
+| `HEALTH_TIMEOUT` | 180 s | waiting for postgres, mail, gitserver and graphite to report healthy |
+| `PASS_TIMEOUT` | 180 s | waiting for a completed pass of the daemon - or, in phase 4, for it to die |
+| `KSIEMGOWY_POLL_TIMEOUT_S` | 60 s | `conftest.py`'s `poll_until`: one assertion waiting for mail to be delivered or a metric to arrive |
+
+```bash
+HEALTH_TIMEOUT=600 PASS_TIMEOUT=600 KSIEMGOWY_POLL_TIMEOUT_S=180 \
+    make system-test     # a slow or heavily loaded machine
+
+PASS_TIMEOUT=10 make system-test   # watching a deliberate breakage fail fast
+```
+
+Raise them on a slow machine; lower them when you are breaking something on
+purpose and do not want to wait three minutes to be told so. A timeout that
+fires prints how long it waited and what it saw in the meantime, so a
+too-small override never looks like a broken stack.
 
 ## Known bugs this test currently pins
 
@@ -232,7 +278,7 @@ documents it.
 
 ### 1. `add_expense()` cannot insert anything on SQLAlchemy 2.0
 
-*Where:* `ksiemgowy/models.py:196-199`.
+*Where:* `ksiemgowy/models.py:197-199` - the offending `**` is on line 198.
 
 ```python
 def add_expense(self, bank_action: MbankAction) -> None:
@@ -247,7 +293,7 @@ def add_expense(self, bank_action: MbankAction) -> None:
 SQLAlchemy 1.x accepted bound parameters as keyword arguments; 2.0 (which is
 what `requirements.txt` resolves to today - 2.0.51) does not, and raises
 `TypeError: execute() got an unexpected keyword argument 'sender_acc_no'`.
-`add_positive_transfer()`, three lines above, already passes the same dict
+`add_positive_transfer()`, seven lines above, already passes the same dict
 *positionally* and is fine, which is exactly why nothing else notices. The fix
 is one pair of asterisks.
 

@@ -21,7 +21,10 @@ idempotent and leaves no state behind:
   docker compose's ``env_file`` can consume,
 * ``phase4/`` - an empty directory ``run.sh`` drops the daemon's final state
   and log into, and which is bind-mounted into the tests container: phase 4
-  has to reason about a *dead* container, which it cannot inspect itself.
+  has to reason about a *dead* container, which it cannot inspect itself,
+* ``observations/`` - an empty directory the tests container may *write* to:
+  where one phase leaves a value it observed for ``run.sh`` to hand to a later
+  phase, which runs in a container of its own and remembers nothing.
 
 The canonical values live in the constants block below; everything else,
 including the two files meant for consumption by other tools, is derived from
@@ -189,7 +192,7 @@ FIXTURES_DIR_IN_MAIL_CONTAINER = "/fixtures"
 # What the daemon dies of when it tries to book an expense. Quoted verbatim
 # from a real run; the keyword named is simply the first field of
 # MbankAction.asdict().
-ADD_EXPENSE_SOURCE_LOCATION = "ksiemgowy/models.py:196"
+ADD_EXPENSE_SOURCE_LOCATION = "ksiemgowy/models.py:197-199"
 ADD_EXPENSE_EXCEPTION_LINE = (
     "TypeError: execute() got an unexpected keyword argument 'sender_acc_no'"
 )
@@ -713,6 +716,13 @@ def main() -> None:
     phase4_dir = TMP_DIR / "phase4"
     phase4_dir.mkdir()
     phase4_dir.chmod(0o755)
+    # The one writable mount the tests container gets: where a phase leaves a
+    # value it observed for run.sh to hand to a later phase (see
+    # tests/conftest.py). Created empty on every run, so a stale value from a
+    # previous run can never be compared against.
+    observations_dir = TMP_DIR / "observations"
+    observations_dir.mkdir()
+    observations_dir.chmod(0o755)
     write_file(
         TMP_DIR / "expected.json",
         json.dumps(

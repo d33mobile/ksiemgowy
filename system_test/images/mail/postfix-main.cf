@@ -27,6 +27,12 @@ inet_protocols = ipv4
 # Matches dovecot's mail_location = maildir:~/Maildir.
 home_mailbox = Maildir/
 
+# Plus addressing. local(8) strips the extension and delivers finanse+foo to
+# finanse's home_mailbox, which lets the test hand the daemon a recipient
+# address that is distinct from its own login and yet really deliverable into
+# the one maildir dovecot serves. Phase 3 uses it for the overdue member.
+recipient_delimiter = +
+
 # Same self-signed material dovecot uses, mounted read-only at /tls.
 smtpd_tls_cert_file = /tls/server.crt
 smtpd_tls_key_file = /tls/server.key

@@ -87,6 +87,46 @@ OUT_DESC = "CZYNSZ ZA LOKAL"
 OUT_BALANCE_PLN = 646.03
 EXPENSE_CATEGORY = "Czynsz"
 
+# The overdue member phase 3 seeds. ksiemgowy.__main__.main only *schedules*
+# ksiemgowy.overdues.notify_about_overdues (every 77 h) and never calls it at
+# startup, so tools/trigger_overdues.py inserts this member and calls the real
+# function itself.
+#
+# A distinct fake account number, so that the seeded transfer can never be
+# confused with the fixture one; the daemon stores it anonymized, exactly like
+# every other account number.
+OVERDUE_SENDER_ACC_NO = "4999...000111"
+OVERDUE_PERSON = "ZAPOMINALSKI CZLONEK"
+OVERDUE_DESC = "SKLADKA CZLONKOWSKA"
+# Deliberately different from both fixture amounts, so that an assertion can
+# tell which transfer it is looking at.
+OVERDUE_AMOUNT_PLN = 100.0
+OVERDUE_BALANCE_PLN = 696.03
+# ksiemgowy.overdues.notify_about_overdues reminds a member whose last payment
+# is between 35 and 55 days old.
+OVERDUE_TRANSFER_AGE_DAYS = 40
+# A plus-addressed mailbox of the same system user: postfix strips the
+# extension and delivers into the very maildir the test reads over IMAP, so the
+# reminder is really deliverable, while the recipient address stays distinct
+# from the daemon's own login and the assertions can tell the two apart.
+# Requires recipient_delimiter = + in images/mail/postfix-main.cf.
+OVERDUE_MEMBER_EMAIL = f"{MAIL_USER}+overdue@{MAIL_DOMAIN}"
+# send_overdue_email() addresses the reminder to the member and blind-copies
+# the sending account. smtplib.send_message() turns both headers into envelope
+# recipients (and strips the Bcc header before transmission), and both resolve
+# to the same maildir here, so one call leaves two messages in the mailbox.
+OVERDUE_DELIVERIES_PER_RUN = 2
+# Quoted verbatim from ksiemgowy/overdues.py: the account the reminder asks
+# people to pay into.
+OVERDUE_PAYMENT_ACC_NO = "56 1140 2004 0000 3902 8108 9394"
+# Another line of the same template. Asserting on it proves the body really
+# survived the UTF-8 round trip through postfix and dovecot.
+OVERDUE_BODY_PHRASE = "Zalecana składka: 100 zł"
+# What models.KsiemgowyDB.postpone_next_notification() adds to the current
+# time once a reminder has gone out.
+OVERDUE_POSTPONE_DAYS = 3
+OVERDUE_POSTPONE_HOURS = 5
+
 # Postgres, git and graphite endpoints, as named in docker-compose.yml.
 POSTGRES_HOST = "postgres"
 POSTGRES_PORT = 5432
@@ -116,6 +156,8 @@ EXTRA_MONTHLY_RESERVATIONS_STARTED_DATE = "2020-11-24"
 # enough that homepage_updater.is_local_state_newer() lets the first push
 # through.
 SEED_DUES_LAST_UPDATED = "01-01-2020"
+# How many commits the bare repository holds before the daemon touches it.
+SEED_COMMIT_COUNT = 1
 
 # Strings the application produces, asserted on by the later phases.
 CONFIRMATION_MAIL_SUBJECT = "ksiemgowyd: zaksiemgowano przelew! :)"
@@ -497,6 +539,32 @@ def build_expected(today: str, now: datetime.datetime) -> T.Dict[str, T.Any]:
             "author_name": GIT_AUTHOR_NAME,
             "author_email": GIT_AUTHOR_EMAIL,
             "seed_dues_last_updated": SEED_DUES_LAST_UPDATED,
+            "seed_commit_count": SEED_COMMIT_COUNT,
+        },
+        # Everything tools/trigger_overdues.py seeds and phase 3 asserts on.
+        # The plaintext values are what the trigger anonymizes with the
+        # application's own mbankmail.anonymize(); the hashes next to them are
+        # this script's independent computation of the same thing, so a
+        # mismatch between the two shows up as a failing assertion rather than
+        # as a silently passing test.
+        "overdue": {
+            "sender_acc_no_plaintext": OVERDUE_SENDER_ACC_NO,
+            "sender_acc_no": anonymize(OVERDUE_SENDER_ACC_NO),
+            "recipient_acc_no": anonymize(ACC_NO),
+            "in_person_plaintext": OVERDUE_PERSON,
+            "in_person": anonymize(OVERDUE_PERSON),
+            "in_desc_plaintext": OVERDUE_DESC,
+            "in_desc": anonymize(OVERDUE_DESC),
+            "amount_pln": OVERDUE_AMOUNT_PLN,
+            "balance": OVERDUE_BALANCE_PLN,
+            "transfer_age_days": OVERDUE_TRANSFER_AGE_DAYS,
+            "member_email": OVERDUE_MEMBER_EMAIL,
+            "deliveries_per_run": OVERDUE_DELIVERIES_PER_RUN,
+            "payment_acc_no": OVERDUE_PAYMENT_ACC_NO,
+            "body_phrase": OVERDUE_BODY_PHRASE,
+            "postpone_days": OVERDUE_POSTPONE_DAYS,
+            "postpone_hours": OVERDUE_POSTPONE_HOURS,
+            "subject": OVERDUE_MAIL_SUBJECT,
         },
         "database": {
             "uri": DATABASE_URI,

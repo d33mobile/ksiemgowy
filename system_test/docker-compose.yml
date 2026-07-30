@@ -98,6 +98,12 @@ services:
       - ./.tmp/config.yaml:/etc/ksiemgowy/config.yaml:ro
       # Mode 0600 on the host, which is what ssh-add insists on.
       - ./.tmp/deploy_key:/run/secrets/deploy_key:ro
+      # Read-only, and never touched by the daemon itself: phase 3 drives
+      # ksiemgowy.overdues from in here, because this is the only container
+      # with the application and its dependencies installed. The script is a
+      # one-shot `docker compose exec`; the daemon process knows nothing of it.
+      - ./tools:/system_test/tools:ro
+      - ./.tmp/expected.json:/system_test/expected.json:ro
     # A crash must stay crashed and stay visible: phase 4 asserts that the
     # daemon dies on the known add_expense() bug, and a restart loop would both
     # hide that and flood the logs the sync primitive greps.

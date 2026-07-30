@@ -38,6 +38,15 @@ log() {
     echo "run.sh: $*"
 }
 
+# Separates the phases in the output, which is otherwise a long wall of pytest
+# and docker compose noise.
+banner() {
+    echo
+    echo "run.sh: =================================================="
+    echo "run.sh: $*"
+    echo "run.sh: =================================================="
+}
+
 fail() {
     echo "run.sh: $*" >&2
     return 1
@@ -73,6 +82,14 @@ trap cleanup EXIT
 prepare_env() {
     log "regenerating .tmp"
     python3 "${HERE}/tools/prepare_env.py"
+}
+
+# secrets.env is generated to be readable by both a POSIX shell and docker
+# compose's env_file, so the endpoints it defines have exactly one source.
+# Sourced after prepare_env(), which writes it.
+load_secrets() {
+    # shellcheck source=/dev/null
+    . "${HERE}/.tmp/secrets.env"
 }
 
 # --profile tests, because the tests service sits in that profile so that a
@@ -168,19 +185,74 @@ wait_for_pass() {
 # output is the test report and belongs on this script's stdout. The exit code
 # is propagated by `set -e`, which sends us into the EXIT trap that dumps the
 # logs and tears the stack down.
+# Any further arguments are passed to `docker compose run` (before the service
+# name), which is how a phase gets told something only this script knows.
 run_phase() {
     local phase="$1"
+    shift
     log "running ${phase}"
-    "${COMPOSE[@]}" run --rm tests pytest -v "tests/${phase}"
+    "${COMPOSE[@]}" run --rm "$@" tests pytest -v "tests/${phase}"
 }
 
+restart_sut() {
+    log "restarting ${SUT}"
+    "${COMPOSE[@]}" restart "${SUT}"
+}
+
+# The commit the bare repository's HEAD points at, read on the git server
+# itself rather than through a clone. The repository is owned by the git user
+# and this runs as root, hence safe.directory.
+git_head() {
+    "${COMPOSE[@]}" exec -T gitserver git \
+        -c "safe.directory=${KSIEMGOWY_GIT_REPO_PATH}" \
+        -C "${KSIEMGOWY_GIT_REPO_PATH}" rev-parse HEAD | tr -d '\r\n'
+}
+
+# Runs the overdue notifier the way nothing else can: __main__.main only
+# schedules it, once every 77 hours. The script runs inside the daemon's own
+# container - the only one with the application installed - and calls the real
+# ksiemgowy.overdues.notify_about_overdues against the real config, database
+# and SMTP server. Its exit code is the phase's.
+trigger_overdues() {
+    log "$1"
+    # PYTHONPATH=/ because the production Dockerfile installs the package as
+    # /ksiemgowy and relies on the interpreter's working directory to find it
+    # (`python -m ksiemgowy`). A script started by path puts its own directory
+    # on sys.path instead, so the application would not be importable.
+    "${COMPOSE[@]}" exec -T -e PYTHONPATH=/ "${SUT}" \
+        python /system_test/tools/trigger_overdues.py
+}
+
+# The phase sequence. `set -e` stops at the first failing phase and sends us
+# into the EXIT trap, which dumps every service's log and tears the stack down,
+# so a later phase never runs against a world an earlier one already broke.
 run_assertions() {
+    local head_before_restart
+
+    banner "phase 1: the daemon's first pass"
     wait_for_pass 1
     run_phase test_first_pass.py
+
+    banner "phase 2: restart and idempotency"
+    head_before_restart="$(git_head)"
+    log "gitserver HEAD before the restart: ${head_before_restart}"
+    restart_sut
+    wait_for_pass 2
+    run_phase test_second_pass.py \
+        -e "KSIEMGOWY_PRE_RESTART_HEAD=${head_before_restart}"
+
+    banner "phase 3a: overdue reminder over real SMTP"
+    trigger_overdues "running the overdue notifier for the first time"
+    run_phase test_overdues.py
+
+    banner "phase 3b: running the overdue notifier again changes nothing"
+    trigger_overdues "running the overdue notifier for the second time"
+    run_phase test_overdues_second_trigger.py
 }
 
 main() {
     prepare_env
+    load_secrets
     build_images
     start_dependencies
     wait_for_healthy

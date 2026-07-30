@@ -25,6 +25,7 @@ the daemon.
 # pylint: disable=redefined-outer-name
 
 import collections
+import datetime
 import email
 import email.header
 import email.message
@@ -163,6 +164,63 @@ def db_rows(db: T.Any) -> T.Callable[..., T.List[T.Dict[str, T.Any]]]:
     return _rows
 
 
+@pytest.fixture(scope="session")
+def overdue_member_row(
+    db_rows: T.Callable[..., T.List[T.Dict[str, T.Any]]],
+    expected: T.Dict[str, T.Any],
+) -> T.Callable[[], T.Dict[str, T.Any]]:
+    """Returns a helper that reads the sender_acc_no_to_email row that
+    tools/trigger_overdues.py seeded, straight out of the real database.
+
+    Phase 3 asserts on ``notify_overdue_no_earlier_than`` in this row: it is
+    where models.KsiemgowyDB.postpone_next_notification() records that a
+    reminder has just gone out and must not go out again for a few days."""
+
+    def _row() -> T.Dict[str, T.Any]:
+        sender_acc_no = expected["overdue"]["sender_acc_no"]
+        rows = db_rows(
+            "SELECT * FROM sender_acc_no_to_email WHERE sender_acc_no = %s",
+            sender_acc_no,
+        )
+        assert len(rows) == 1, (
+            f"tools/trigger_overdues.py should have registered exactly one "
+            f"member under the anonymized account number {sender_acc_no!r}, "
+            f"the database holds {len(rows)} such rows: {rows}"
+        )
+        return rows[0]
+
+    return _row
+
+
+@pytest.fixture(scope="session")
+def postponement_window(
+    expected: T.Dict[str, T.Any]
+) -> T.Callable[[], T.Tuple[datetime.datetime, datetime.datetime]]:
+    """Returns a helper computing the interval that
+    ``notify_overdue_no_earlier_than`` must fall into after **exactly one**
+    postponement.
+
+    models.KsiemgowyDB.postpone_next_notification() adds three days and five
+    hours to the moment the reminder went out, which is a little before now.
+    An hour of slack at the lower end covers a slow phase and a little clock
+    skew between the containers; it is still an order of magnitude less than
+    the distance to where a second postponement would have landed, so the
+    window really does tell one reminder from two."""
+
+    def _window() -> T.Tuple[datetime.datetime, datetime.datetime]:
+        overdue = expected["overdue"]
+        postponement = datetime.timedelta(
+            days=overdue["postpone_days"], hours=overdue["postpone_hours"]
+        )
+        now = datetime.datetime.now()
+        return (
+            now + postponement - datetime.timedelta(hours=1),
+            now + postponement + datetime.timedelta(minutes=1),
+        )
+
+    return _window
+
+
 # --------------------------------------------------------------------------
 # IMAP
 # --------------------------------------------------------------------------
@@ -284,6 +342,30 @@ def decode_body() -> T.Callable[[email.message.Message], str]:
         return "\n".join(chunks)
 
     return _decode
+
+
+@pytest.fixture(scope="session")
+def count_reminders(
+    wait_for_message: T.Callable[..., email.message.Message],
+    mailbox_subjects: T.Callable[[], T.List[str]],
+    expected: T.Dict[str, T.Any],
+) -> T.Callable[[], T.Tuple[int, T.List[str]]]:
+    """Returns a helper counting the overdue reminders in the mailbox, and
+    handing back the whole subject list for the failure message.
+
+    It waits for the first reminder before counting: polling for an *absence*
+    can never terminate, so the honest way to assert that no second reminder
+    was sent is to establish that the first one has arrived and only then
+    count. Otherwise a delivery that was merely slow would look exactly like
+    successful suppression."""
+
+    def _count() -> T.Tuple[int, T.List[str]]:
+        subject = expected["overdue"]["subject"]
+        wait_for_message(subject)
+        subjects = mailbox_subjects()
+        return subjects.count(subject), subjects
+
+    return _count
 
 
 # --------------------------------------------------------------------------

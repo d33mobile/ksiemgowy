@@ -1,0 +1,77 @@
+name: system test
+
+# The end-to-end suite documented in system_test/README.md: the real daemon
+# against a real IMAP/SMTP server, a real git remote over SSH, a real
+# PostgreSQL and a real carbon endpoint, in containers.
+#
+# Deliberately a workflow of its own rather than another job in pythonapp.yml.
+# That workflow lints and unit-tests a plain checkout in seconds and commits
+# generated coverage back to the repository; this one builds five images and
+# runs a whole stack, needs no write access, and is the only thing here that
+# depends on docker. Keeping them apart means a lint failure is still reported
+# in seconds, and a red system test cannot be mistaken for a red unit test.
+on:
+    push:
+    pull_request:
+    # Nothing this suite depends on is pinned: the base images are referenced
+    # by tag, apt and pip resolve at build time, and requirements.txt carries
+    # no version constraints. It can therefore start failing without a single
+    # commit - which is exactly what a scheduled run catches and no
+    # push-triggered run ever will. Same monthly cadence as pythonapp.yml, a
+    # few hours off its slot: the top of the hour is the busiest moment on
+    # GitHub's scheduler, and runs queued there are the first to be delayed.
+    schedule:
+        - cron: '0 4 1 * *'
+    # Re-running by hand is worth having for a suite whose result depends on
+    # upstream images and on the wall clock (the fixtures are dated "today"),
+    # so that reproducing a scheduled failure does not need an empty commit.
+    workflow_dispatch:
+
+# The suite reads the checkout and nothing else. The only git repository it
+# pushes to is the one it starts inside its own compose network.
+permissions:
+    contents: read
+
+jobs:
+    system_test:
+        runs-on: ubuntu-latest
+
+        # Locally the suite takes ~1 minute warm and ~2.5 minutes cold; a
+        # runner is always cold and pulls every base image over the network
+        # first, so image build time dominates. This is deliberate headroom -
+        # large enough that a slow or loaded runner is never by itself the
+        # reason for a red build, small enough that a wedged run does not
+        # occupy a runner for an hour. If a runner does turn out to be slower
+        # than the suite's own patience, every wait in it is bounded by an
+        # environment variable that can be raised here without touching any
+        # code: HEALTH_TIMEOUT, PASS_TIMEOUT and KSIEMGOWY_POLL_TIMEOUT_S
+        # (see system_test/README.md, section "Timeouts").
+        timeout-minutes: 30
+
+        steps:
+            # v4 rather than the @v2 pythonapp.yml still pins: v2 runs on a
+            # Node runtime GitHub has already retired.
+            - uses: actions/checkout@v4
+            # Everything the suite needs is preinstalled on ubuntu-latest -
+            # Docker with the Compose v2 plugin (`docker compose`, not the
+            # removed `docker-compose`), python3 for tools/prepare_env.py,
+            # ssh-keygen for the deploy key and openssl for the TLS material -
+            # so there is nothing to install here. This step exists so that the
+            # day one of them stops being part of the image, the job says which
+            # one, instead of failing somewhere in the middle of run.sh.
+            - name: Check the runner has what the suite needs
+              run: |
+                  docker --version
+                  docker compose version
+                  python3 --version
+                  command -v ssh-keygen
+                  ssh -V
+                  openssl version
+            # run.sh installs an EXIT trap that prints `docker compose ps -a`
+            # and every service's timestamped log before tearing the stack
+            # down. It fires inside run.sh's own process, i.e. before make
+            # sees the non-zero status and long before this step's shell
+            # aborts on it, so a failing job already contains the whole stack
+            # log. Nothing needs to be re-collected with `if: failure()`.
+            - name: Run the end-to-end suite
+              run: make system-test

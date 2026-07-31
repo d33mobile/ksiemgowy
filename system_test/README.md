@@ -54,7 +54,7 @@ network, **no published host ports** - the stack only ever talks to itself.
 
 | Service | What it is | Real, or built for the test? |
 |---|---|---|
-| `postgres` | `postgres:15-alpine` | **Real**, unmodified upstream image. PostgreSQL is the flavour production uses (cf. `ksiemgowy/views_postgres.sql`). |
+| `postgres` | `postgres:15-alpine` | **Real**, unmodified upstream image. The database flavour is a choice this suite makes rather than one the application dictates - the one place where the test environment may not match a given deployment. See *Which database* below. |
 | `mail` | **Dovecot 2.3.19.1** on IMAPS 993 and **Postfix 3.7.11** on SMTPS 465, stock Debian packages | **Real off-the-shelf daemons.** Only the configuration is ours. Postfix authenticates against dovecot's SASL socket, and delivers to the very maildir dovecot serves, so the whole SMTP → delivery → IMAP round trip is observable. |
 | `gitserver` | **OpenSSH `sshd`** + **`git`**, stock Debian packages, one bare repository under `/srv/git` | **Real.** Public-key-only sshd, a real `git-upload-pack`/`git-receive-pack` over a real SSH connection. Nothing is stubbed. |
 | `graphite` | ~170 lines of stdlib Python implementing the carbon **plaintext** protocol and appending every line it receives to a log | **Purpose-built stub - be honest about this one.** It is *not* Graphite: no whisper files, no graphite-web, no aggregation, no retention. It is a faithful implementation of the one thing the application uses (`metric value timestamp\n` on a TCP socket, one connection per metric) and a recorder for what arrived. That is the entire protocol under test; a full Graphite would add nothing but minutes of startup. |
@@ -67,6 +67,29 @@ key, a self-signed TLS certificate, the two mBank fixture e-mails (built from
 the repository's own `docs/przykladowy_zalacznik_mbanku.html`, re-dated to
 today), the daemon's `config.yaml`, `secrets.env`, and `expected.json` - the
 single place every assertion draws its expected values from.
+
+### Which database
+
+The application does not have a database flavour. `models.KsiemgowyDB` does
+`sqlalchemy.create_engine(database_uri)` on whatever `DATABASE_URI` the config
+happens to hold, and that is the whole of it - any SQLAlchemy URL will do, and
+which engine is behind it is a deployment decision.
+
+This suite deliberately points it at a real PostgreSQL, because PostgreSQL is
+what `ksiemgowy/views_postgres.sql` is written for. But the repository also
+ships `ksiemgowy/views.sql`, whose `json_extract()` and `julianday()` are
+SQLite, and the production `docker-compose.yml` bind-mounts `db_private/` and
+`db_public/` directories, which is what a file-backed database looks like - so
+SQLite deployments evidently exist as well. (Neither `.sql` file is applied by
+the code; both are hand-maintained sets of reporting views, and the pair of
+them is the only evidence in the repository about which engines are in use.)
+
+So this is the one component of the test environment that may differ from the
+deployment you care about. Everything else here is exercised the way any
+deployment exercises it; the engine is a choice. Note that the choice is not
+free-floating either: the assertions talk to the database through `psycopg2`
+and `run.sh` brings up a `postgres` service, so pointing the suite at SQLite
+would be a change to the suite, not a configuration switch.
 
 ### The hardcoded `smtp.gmail.com`
 

@@ -1,11 +1,9 @@
-"""Tests for mail_relay. E-mails are really signed and verified, with a CA
-made for the test; only the SMTP client is replaced."""
+"""Tests for mail_relay. Only the SMTP client is replaced."""
 
 import email
 import email.policy
 import io
 import pathlib
-import subprocess
 import tempfile
 import unittest
 import unittest.mock
@@ -29,43 +27,18 @@ CARD = "mBank: Płatność kartą 5,00 PLN TAJNE; Dost. 1,00 PLN"
 UNKNOWN = "mBank: Przelew natychmiastowy TAJNE 5,00 PLN"
 
 
-def openssl(*args: str, data: bytes | None = None) -> bytes:
-    return subprocess.run(
-        ["openssl", *args], input=data, capture_output=True, check=True
-    ).stdout
+HEADERS = (
+    b"Received: from a.example (a.example [192.0.2.1])\r\n"
+    b"\tby b.example;  Mon, 28 Dec 2026 07:00:00 +0100\r\n"
+    b"Message-ID: <original@mbank.pl>\r\n"
+    b"Date: Mon, 28 Dec 2026 07:00:00 +0100\r\n"
+    b"Subject: mBank -  powiadomienie e-mail\r\n"
+    b"From: mBank <kontakt@mbank.pl>\r\n"
+    b"X-Custom: =?utf-8?q?=C5=BC?=\r\n"
+)
 
 
 class MailRelayTestCase(unittest.TestCase):
-    keys: pathlib.Path
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        directory = tempfile.TemporaryDirectory()
-        cls.addClassCleanup(directory.cleanup)
-        cls.keys = pathlib.Path(directory.name)
-        for name in ("ca", "rogue-ca"):
-            openssl(
-                *("req", "-x509", "-newkey", "rsa:2048", "-nodes"),
-                *("-subj", f"/CN={name}", "-days", "2"),
-                *("-keyout", f"{cls.keys}/{name}.key"),
-                *("-out", f"{cls.keys}/{name}.pem"),
-            )
-        for name, ca, address in (
-            ("mbank", "ca", "kontakt@mbank.pl"),
-            ("stranger", "ca", "kontakt@example.com"),
-            ("fake", "rogue-ca", "kontakt@mbank.pl"),
-        ):
-            openssl(
-                *("req", "-x509", "-newkey", "rsa:2048", "-nodes"),
-                *("-subj", f"/CN={name}/emailAddress={address}"),
-                *("-CA", f"{cls.keys}/{ca}.pem"),
-                *("-CAkey", f"{cls.keys}/{ca}.key", "-days", "2"),
-                *("-addext", "basicConstraints=critical,CA:FALSE"),
-                *("-addext", "extendedKeyUsage=emailProtection"),
-                *("-keyout", f"{cls.keys}/{name}.key"),
-                *("-out", f"{cls.keys}/{name}.pem"),
-            )
-
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -78,7 +51,7 @@ class MailRelayTestCase(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.sendmail = self.smtp_class().__enter__().sendmail
 
-    def make_email(self, *rows: str, signer: str = "mbank") -> bytes:
+    def make_email(self, *rows: str) -> bytes:
         table = "".join(
             f"<tr><td>0{i}:50</td><td>{row}</td></tr>"
             for i, row in enumerate(rows)
@@ -90,18 +63,12 @@ class MailRelayTestCase(unittest.TestCase):
             subtype="html",
             filename="powiadomienie.htm",
         )
-        signed = openssl(
-            *("cms", "-sign", "-signer", f"{self.keys}/{signer}.pem"),
-            *("-inkey", f"{self.keys}/{signer}.key"),
-            data=inner.as_bytes(),
-        )
-        return b"From: mBank <kontakt@mbank.pl>\n" + signed
+        return HEADERS + inner.as_bytes()
 
     def run_main(self, content: bytes) -> None:
         argv = ["mail_relay", "--to=out@example.net"]
         argv.append(f"--accounts={self.accounts}")
         argv.append(f"--failed-dir={self.failed_dir}")
-        argv.append(f"--ca-file={self.keys}/ca.pem")
         stdin = unittest.mock.Mock(buffer=io.BytesIO(content))
         with (
             unittest.mock.patch("sys.argv", argv),
@@ -145,16 +112,37 @@ class MailRelayTestCase(unittest.TestCase):
         self.sendmail.assert_not_called()
         self.assertEqual(self.failed(), [])
 
-    def test_emails_not_signed_by_mbank_are_rejected(self) -> None:
+    def test_original_headers_are_unchanged(self) -> None:
+        for newline in (b"\r\n", b"\n"):
+            with self.subTest(newline=newline):
+                self.sendmail.reset_mock()
+                content = self.make_email(FROM_FRIEND)
+                self.run_main(content.replace(b"\r\n", newline))
+                sent = self.sendmail.call_args.args[2]
+                self.assertTrue(sent.startswith(HEADERS))
+                headers = sent.split(b"\r\n\r\n")[0].lower()
+                self.assertEqual(headers.count(b"content-type:"), 1)
+                self.assertEqual(headers.count(b"mime-version:"), 1)
+
+    def test_sample_email(self) -> None:
+        docs = pathlib.Path(__file__).parent.parent / "docs"
+        content = (docs / "przykladowy_zalacznik_mbanku.eml").read_bytes()
+        self.run_main(content)
+        text = self.sent_text()
+        self.assertIn("2021-05-07 01:50 mBank: Przelew przych.", text)
+        self.assertIn("mBank - powiadomienie e-mail", text)
+        self.assertEqual(self.failed(), [])
+
+    def test_emails_from_others_are_rejected(self) -> None:
         good = self.make_email(FROM_FRIEND)
-        for name, content in {
-            "unsigned": b"From: kontakt@mbank.pl\n\nmBank: Przelew",
-            "other signer": self.make_email(FROM_FRIEND, signer="stranger"),
-            "untrusted CA": self.make_email(FROM_FRIEND, signer="fake"),
-            "modified": good.replace(b"powiadomienie", b"Powiadomienie"),
+        sender = b"From: mBank <kontakt@mbank.pl>\r\n"
+        for name, replacement in {
+            "missing": b"",
+            "other": b"From: kontakt@mbank.pl <x@example.com>\r\n",
+            "two": sender + b"From: x@example.com\r\n",
         }.items():
             with self.subTest(name):
-                self.assertNotEqual(content, good)
+                content = good.replace(sender, replacement)
                 self.run_main(content)
                 self.sendmail.assert_not_called()
                 self.assertIn(content, self.failed())

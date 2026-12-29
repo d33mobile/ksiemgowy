@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Relays mBank notifications, keeping only transfers of listed accounts.
 
-Reads an e-mail from stdin and checks that mBank signed it (S/MIME). Then it
-builds a new e-mail with only the transfers whose source or target account is
-listed, so nothing else can leak. Nothing is sent if there are none. Needs
-Python 3.11+ and the openssl command.
+Reads an e-mail from stdin and replaces its content with only the transfers
+whose source or target account is listed, so nothing else can leak. Nothing is
+sent if there are none. Headers are passed on unchanged, except for those that
+describe the content. Needs Python 3.11+ and no dependencies.
+
+The sender is recognized by the From header, which is easy to forge. What
+protects from fake e-mails is keeping the receiving address secret.
 
 Meant to be used as a chasquid pipe alias, together with a second alias that
 chasquid forwards to the final recipient, retrying if needed:
@@ -28,16 +31,13 @@ import html.parser
 import pathlib
 import re
 import smtplib
-import subprocess
 import sys
 import tempfile
 import traceback
 from email.message import EmailMessage
 
 SMTP_TIMEOUT_SECONDS = 20
-OPENSSL_TIMEOUT_SECONDS = 5
-SIGNER = "kontakt@mbank.pl"
-DEFAULT_CA_FILE = "/etc/ssl/certs/ca-certificates.crt"
+MBANK_ADDRESS = "kontakt@mbank.pl"
 
 ACCOUNT_DIGITS = 26
 ENTRY_PREFIX = "mBank: "
@@ -73,33 +73,6 @@ class TextExtractor(html.parser.HTMLParser):
         self.chunks.append(data)
 
 
-def verify_signature(content: bytes, ca_file: str) -> bytes:
-    """Returns the part of the e-mail that was signed by mBank. Raises
-    ValueError if there is none. Headers of the e-mail are not signed."""
-    with tempfile.TemporaryDirectory() as directory:
-        signer = f"{directory}/signer.pem"
-        signed = f"{directory}/signed.eml"
-        verified = subprocess.run(
-            ["openssl", "cms", "-verify", "-CAfile", ca_file, "-no-CApath"]
-            + ["-signer", signer, "-out", signed],
-            input=content,
-            capture_output=True,
-            timeout=OPENSSL_TIMEOUT_SECONDS,
-        )
-        if verified.returncode != 0:
-            reason = verified.stderr.decode(errors="replace")
-            raise ValueError(f"no valid signature: {reason}")
-        addresses = subprocess.run(
-            ["openssl", "x509", "-in", signer, "-noout", "-email"],
-            capture_output=True,
-            check=True,
-            timeout=OPENSSL_TIMEOUT_SECONDS,
-        ).stdout.decode()
-        if SIGNER not in addresses.split():
-            raise ValueError(f"signed by somebody else: {addresses!r}")
-        return pathlib.Path(signed).read_bytes()
-
-
 def load_accounts(path: pathlib.Path) -> list[str]:
     """Loads account numbers, allowing spaces and # comments."""
     accounts = []
@@ -125,10 +98,15 @@ def is_listed(shown: str, accounts: list[str]) -> bool:
     )
 
 
-def get_text(signed: bytes) -> str:
+def is_from_mbank(msg: email.message.Message) -> bool:
+    """Checks the From header."""
+    senders = email.utils.getaddresses(msg.get_all("From", []))
+    return [address.lower() for _, address in senders] == [MBANK_ADDRESS]
+
+
+def get_text(msg: email.message.Message) -> str:
     """Returns the text of the first attachment that mentions transfers, or
     an empty string."""
-    msg = email.message_from_bytes(signed)
     for part in msg.walk():
         if part.get_content_type() != "text/html" or not part.get_filename():
             continue
@@ -168,17 +146,23 @@ def select_rows(text: str, accounts: list[str]) -> tuple[list[Row], int]:
     return rows, unknown
 
 
-def build_email(date: str, rows: list[Row], sender: str) -> EmailMessage:
-    """Builds a new e-mail that resembles the one from mBank enough to be
-    understood by the same parsers."""
-    msg = EmailMessage(policy=email.policy.SMTP)
-    msg["From"] = email.utils.formataddr(("mBank via relay", sender))
-    msg["To"] = "undisclosed-recipients:;"
-    msg["Subject"] = f"mBank - przelewy z {date}"
-    msg["Date"] = email.utils.formatdate(localtime=True)
-    msg["Message-ID"] = email.utils.make_msgid(
-        domain=sender.rpartition("@")[2]
+def get_kept_headers(content: bytes) -> bytes:
+    """Returns original headers, except for those that describe the content.
+    They are copied as bytes, because parsing could reformat them."""
+    headers = re.split(rb"\r?\n\r?\n", content, maxsplit=1)[0]
+    # A header continues in the following lines that start with whitespace.
+    fields = re.split(rb"\r?\n(?![ \t])", headers)
+    return b"\r\n".join(
+        b"\r\n".join(field.splitlines())
+        for field in fields
+        if not field.lower().startswith((b"content-", b"mime-version:"))
     )
+
+
+def build_content(date: str, rows: list[Row]) -> bytes:
+    """Builds new content, with headers that describe it. It resembles the
+    original enough to be understood by the same parsers."""
+    msg = EmailMessage(policy=email.policy.SMTP)
     msg.set_content(
         "\n".join(f"{date} {row.time} {row.description}" for row in rows)
     )
@@ -195,14 +179,17 @@ def build_email(date: str, rows: list[Row], sender: str) -> EmailMessage:
         filename=filename,
         params={"name": filename},
     )
-    return msg
+    return msg.as_bytes()
 
 
 def relay(content: bytes, args: argparse.Namespace) -> None:
     """Relays a single e-mail. Raises an exception if anything about it was
     not understood, but only after sending what was."""
     accounts = load_accounts(args.accounts)
-    text = get_text(verify_signature(content, args.ca_file))
+    msg = email.message_from_bytes(content)
+    if not is_from_mbank(msg):
+        raise ValueError("not from mBank")
+    text = get_text(msg)
     if not text:
         return
     rows, unknown = select_rows(text, accounts)
@@ -210,12 +197,16 @@ def relay(content: bytes, args: argparse.Namespace) -> None:
         date = DATE_RE.search(text.split(ENTRY_PREFIX)[0])
         if not date:
             raise ValueError("transfers without a date")
-        msg = build_email(date[0], rows, "relay@" + args.to.split("@")[1])
+        new_content = build_content(date[0], rows)
         with smtplib.SMTP(
             args.host, args.port, timeout=SMTP_TIMEOUT_SECONDS
         ) as smtp:
             # The empty envelope sender prevents bounces and mail loops.
-            smtp.sendmail("", [args.to], msg.as_bytes())
+            smtp.sendmail(
+                "",
+                [args.to],
+                get_kept_headers(content) + b"\r\n" + new_content,
+            )
     if unknown:
         raise ValueError(f"{unknown} transfers in an unknown format")
 
@@ -226,7 +217,6 @@ def main() -> None:
     parser.add_argument("--to", required=True)
     parser.add_argument("--accounts", required=True, type=pathlib.Path)
     parser.add_argument("--failed-dir", required=True, type=pathlib.Path)
-    parser.add_argument("--ca-file", default=DEFAULT_CA_FILE)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=25)
     args = parser.parse_args()

@@ -1,0 +1,20 @@
+name: transfer-pinger
+
+on: push
+
+jobs:
+    test:
+        runs-on: ubuntu-latest
+
+        steps:
+            - uses: actions/checkout@v4
+            - uses: actions/setup-python@v5
+              with:
+                  python-version: "3.11"
+            - name: Run tests
+              run: python -m unittest discover -v -s transfer_pinger
+            - name: Check types and style
+              run: |
+                  pip install mypy==1.13.0 flake8==7.1.1
+                  mypy --config-file=/dev/null --strict transfer_pinger/transfer_pinger.py
+                  flake8 transfer_pinger/

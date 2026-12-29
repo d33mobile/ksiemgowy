@@ -12,5 +12,5 @@ if [ "$installed" != "$latest" ]; then
     exit 1
 fi
 if [ -n "${PING_URL:-}" ]; then
-    curl -fsS -m 10 --retry 5 -o /dev/null "$PING_URL"
+    python3 -c 'import sys, urllib.request as r; r.urlopen(sys.argv[1], timeout=30)' "$PING_URL"
 fi

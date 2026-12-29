@@ -1,0 +1,20 @@
+name: mail-relay
+
+on: push
+
+jobs:
+    test:
+        runs-on: ubuntu-latest
+
+        steps:
+            - uses: actions/checkout@v4
+            - uses: actions/setup-python@v5
+              with:
+                  python-version: "3.11"
+            - name: Run tests
+              run: python -m unittest discover -v -s mail_relay
+            - name: Check types and style
+              run: |
+                  pip install mypy==1.13.0 flake8==7.1.1
+                  mypy --config-file=/dev/null --strict mail_relay/mail_relay.py
+                  flake8 mail_relay/

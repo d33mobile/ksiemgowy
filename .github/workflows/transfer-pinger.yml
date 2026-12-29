@@ -18,3 +18,5 @@ jobs:
                   pip install mypy==1.13.0 flake8==7.1.1
                   mypy --config-file=/dev/null --strict transfer_pinger/transfer_pinger.py
                   flake8 transfer_pinger/
+            - name: Check shell scripts
+              run: shellcheck transfer_pinger/deploy/install.sh transfer_pinger/deploy/chasquid-update-check

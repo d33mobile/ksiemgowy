@@ -1,15 +1,16 @@
-"""Tests for transfer_pinger. Pings go to a real local HTTP server and the
-state is a real SQLite file; only the IMAP connection is replaced."""
+"""Tests for transfer_pinger. Pings go to a real local HTTP server and e-mails
+are stored in a real directory."""
 
+import dataclasses
 import email
 import http.server
+import os
 import pathlib
 import tempfile
 import threading
 import tomllib
 import typing as T
 import unittest
-import unittest.mock
 from decimal import Decimal
 
 import transfer_pinger
@@ -108,7 +109,7 @@ class RuleTestCase(unittest.TestCase):
             transfer_pinger.Rule("x", "przych", "1", Decimal(1), "")
 
 
-class RunTestCase(unittest.TestCase):
+class ProcessTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.pings: list[str] = []
         self.status = 200
@@ -128,52 +129,71 @@ class RunTestCase(unittest.TestCase):
         self.addCleanup(server.shutdown)
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
-        state_dir = tempfile.TemporaryDirectory()
-        self.addCleanup(state_dir.cleanup)
-        self.rule = {
-            "name": "dues",
-            "direction": "in",
-            "account": "81089394",
-            "amount": "200.00",
-            "ping_url": f"http://127.0.0.1:{server.server_port}/dues",
-        }
-        self.config: dict[str, T.Any] = {
-            "state_path": f"{state_dir.name}/state.sqlite",
-            "imap": {},
-            "rules": [self.rule],
-        }
+        spool_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(spool_dir.cleanup)
+        self.spool = pathlib.Path(spool_dir.name)
+        for name in ("tmp", "new", "ignored", "failed"):
+            (self.spool / name).mkdir()
+        self.rule = transfer_pinger.Rule(
+            name="dues",
+            direction="in",
+            account="81089394",
+            amount=Decimal("200.00"),
+            ping_url=f"http://127.0.0.1:{server.server_port}/dues",
+        )
 
-    def run_once(self) -> bool:
-        with unittest.mock.patch.object(
-            transfer_pinger,
-            "fetch_recent_emails",
-            return_value=[email.message_from_bytes(SAMPLE_EMAIL)],
-        ):
-            return transfer_pinger.run(self.config)
+    def count(self, name: str) -> int:
+        return len(list((self.spool / name).iterdir()))
 
-    def test_pings_only_once(self) -> None:
-        self.assertTrue(self.run_once())
-        self.assertTrue(self.run_once())
+    def test_pings_and_removes_the_email(self) -> None:
+        transfer_pinger.receive(self.spool, SAMPLE_EMAIL)
+        self.assertEqual((self.count("tmp"), self.count("new")), (0, 1))
+        for _ in range(2):
+            self.assertTrue(transfer_pinger.process(self.spool, [self.rule]))
         self.assertEqual(self.pings, ["/dues"])
+        self.assertEqual(self.count("new"), 0)
 
     def test_different_amount_does_not_ping(self) -> None:
-        self.rule["amount"] = "199.99"
-        self.assertTrue(self.run_once())
+        rule = dataclasses.replace(self.rule, amount=Decimal("199.99"))
+        transfer_pinger.receive(self.spool, SAMPLE_EMAIL)
+        self.assertTrue(transfer_pinger.process(self.spool, [rule]))
         self.assertEqual(self.pings, [])
+        self.assertEqual(self.count("new"), 0)
 
     def test_failed_ping_is_retried(self) -> None:
+        transfer_pinger.receive(self.spool, SAMPLE_EMAIL)
         self.status = 500
         with self.assertLogs("transfer_pinger", "ERROR"):
-            self.assertFalse(self.run_once())
+            self.assertFalse(transfer_pinger.process(self.spool, [self.rule]))
+        self.assertEqual(self.count("new"), 1)
         self.status = 200
-        self.assertTrue(self.run_once())
+        self.assertTrue(transfer_pinger.process(self.spool, [self.rule]))
         self.assertEqual(self.pings, ["/dues", "/dues"])
+        self.assertEqual(self.count("new"), 0)
+
+    def test_retries_eventually_stop(self) -> None:
+        transfer_pinger.receive(self.spool, SAMPLE_EMAIL)
+        for path in (self.spool / "new").iterdir():
+            os.utime(path, (0, 0))
+        self.status = 500
+        with self.assertLogs("transfer_pinger", "ERROR"):
+            self.assertFalse(transfer_pinger.process(self.spool, [self.rule]))
+        self.assertEqual((self.count("new"), self.count("failed")), (0, 1))
 
     def test_ambiguous_rules_ping_nothing(self) -> None:
-        self.config["rules"].append({**self.rule, "name": "duplicate"})
+        duplicate = dataclasses.replace(self.rule, name="duplicate")
+        transfer_pinger.receive(self.spool, SAMPLE_EMAIL)
         with self.assertLogs("transfer_pinger", "ERROR"):
-            self.assertFalse(self.run_once())
+            self.assertFalse(
+                transfer_pinger.process(self.spool, [self.rule, duplicate])
+            )
         self.assertEqual(self.pings, [])
+        self.assertEqual(self.count("failed"), 1)
+
+    def test_unrelated_email_is_kept_as_ignored(self) -> None:
+        transfer_pinger.receive(self.spool, b"Subject: hi\n\nhello\n")
+        self.assertTrue(transfer_pinger.process(self.spool, [self.rule]))
+        self.assertEqual(self.count("ignored"), 1)
 
 
 class ConfigExampleTestCase(unittest.TestCase):

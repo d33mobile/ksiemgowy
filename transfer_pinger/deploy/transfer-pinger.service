@@ -1,0 +1,22 @@
+[Unit]
+Description=Ping healthchecks for received mBank transfers
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/transfer_pinger --spool=/var/spool/transfer_pinger process --config=${CREDENTIALS_DIRECTORY}/config.toml
+LoadCredential=config.toml:/etc/transfer_pinger/config.toml
+User=transfer-pinger
+ReadWritePaths=/var/spool/transfer_pinger
+CapabilityBoundingSet=
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+SystemCallFilter=@system-service

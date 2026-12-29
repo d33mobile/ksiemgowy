@@ -1,0 +1,16 @@
+#!/bin/bash
+# Exits with an error if the installed chasquid is not the latest release.
+set -euo pipefail
+
+installed=$(cat /usr/local/share/chasquid-version)
+latest=$(git ls-remote --tags --refs https://github.com/albertito/chasquid \
+    | sed -n 's#.*refs/tags/\(v[0-9.]*\)$#\1#p' | sort -V | tail -n1)
+[ -n "$latest" ]
+
+if [ "$installed" != "$latest" ]; then
+    echo "chasquid $latest is available, installed: $installed" >&2
+    exit 1
+fi
+if [ -n "${PING_URL:-}" ]; then
+    curl -fsS -m 10 --retry 5 -o /dev/null "$PING_URL"
+fi

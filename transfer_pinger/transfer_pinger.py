@@ -1,17 +1,9 @@
 #!/usr/bin/env python3
 """Pings a healthcheck URL whenever mBank reports a transfer matching a rule.
 
-Meant to be run periodically, e.g. from cron. Needs Python 3.11+ and nothing
-outside of the standard library. Example configuration:
-
-    state_path = "/var/lib/transfer_pinger/state.sqlite"
-
-    [imap]
-    server = "imap.gmail.com"
-    login = "me@example.com"
-    password = "secret"          # for GMail, use an app password:
-                                 # https://myaccount.google.com/apppasswords
-    filter = '(FROM "kontakt@mbank.pl")'
+Needs Python 3.11+ and nothing outside of the standard library. The mail
+server pipes e-mails to the "receive" command, which only stores them. The
+"process" command, run periodically, sends the pings. Example configuration:
 
     [[rules]]
     name = "rent"
@@ -24,18 +16,17 @@ outside of the standard library. Example configuration:
 """
 
 import argparse
-import contextlib
 import dataclasses
-import datetime
 import email
 import email.message
 import html.parser
-import imaplib
 import logging
+import os
+import pathlib
 import re
-import sqlite3
-import ssl
 import sys
+import tempfile
+import time
 import tomllib
 import typing as T
 import urllib.request
@@ -43,9 +34,9 @@ from decimal import Decimal
 
 LOGGER = logging.getLogger("transfer_pinger")
 
-# Older e-mails are ignored: pinging for them would make a payment that has
-# stopped arriving look healthy.
-MAX_EMAIL_AGE_DAYS = 7
+# Retries have to end at some point: they repeat all pings of an e-mail, which
+# could make a payment that has stopped arriving look healthy.
+MAX_RETRY_SECONDS = 7 * 24 * 3600
 NETWORK_TIMEOUT_SECONDS = 30
 
 ENTRY_PREFIX = "mBank: "
@@ -160,96 +151,104 @@ def find_entries_in_email(msg: email.message.Message) -> list[str]:
     return []
 
 
-def fetch_recent_emails(
-    imap_config: dict[str, str],
-) -> T.Iterator[email.message.Message]:
-    """Yields recent e-mails, leaving their read/unread status untouched."""
-    since = datetime.date.today() - datetime.timedelta(days=MAX_EMAIL_AGE_DAYS)
-    with imaplib.IMAP4_SSL(
-        imap_config["server"],
-        # imaplib does not verify certificates unless given a context.
-        ssl_context=ssl.create_default_context(),
-        timeout=NETWORK_TIMEOUT_SECONDS,
-    ) as imap:
-        imap.login(imap_config["login"], imap_config["password"])
-        imap.select("INBOX", readonly=True)
-        _, found = imap.search(
-            None, imap_config["filter"], "SINCE", since.strftime("%d-%b-%Y")
-        )
-        for number in found[0].split():
-            _, response = imap.fetch(number, "(BODY.PEEK[])")
-            content = response[0]
-            if not isinstance(content, tuple):
-                raise OSError(f"could not fetch e-mail {number!r}")
-            yield email.message_from_bytes(content[1])
-
-
 def ping(url: str) -> None:
     """Pings the URL, raising an exception unless it responds with success."""
     with urllib.request.urlopen(url, timeout=NETWORK_TIMEOUT_SECONDS):
         pass
 
 
-def handle_entry(entry: str, rules: list[Rule]) -> None:
-    """Pings the URL of the rule matching a transfer, if there is any."""
-    transfer = parse_transfer(entry)
+def find_rule(transfer: Transfer, rules: list[Rule]) -> Rule | None:
+    """Returns the matching rule, raising ValueError if it's ambiguous."""
     matching = [rule for rule in rules if rule.matches(transfer)]
     if len(matching) > 1:
         names = ", ".join(rule.name for rule in matching)
         raise ValueError(f"transfer matches more than one rule: {names}")
-    for rule in matching:
-        ping(rule.ping_url)
-        LOGGER.info("pinged %s", rule.name)
+    return matching[0] if matching else None
 
 
-def handle_email(
-    msg: email.message.Message, rules: list[Rule], state: sqlite3.Connection
-) -> bool:
-    """Handles transfers not handled so far. Returns False if any failed;
-    those are going to be retried during the next run."""
-    success = True
-    for position, entry in enumerate(find_entries_in_email(msg)):
-        key = (msg["Message-ID"] or msg["Date"], position)
-        if state.execute(
-            "SELECT 1 FROM handled WHERE message_id = ? AND position = ?", key
-        ).fetchone():
-            continue
+def receive(spool: pathlib.Path, content: bytes) -> None:
+    """Durably stores an e-mail. The mail server does not retry a failed
+    command, so nothing that could be done later belongs here."""
+    with tempfile.NamedTemporaryFile(
+        dir=spool / "tmp", suffix=".eml", delete=False
+    ) as output:
+        output.write(content)
+        output.flush()
+        os.fchmod(output.fileno(), 0o640)
+        os.fsync(output.fileno())
+    path = pathlib.Path(output.name)
+    path.rename(spool / "new" / path.name)
+
+
+def process_email(content: bytes, rules: list[Rule]) -> str | None:
+    """Pings for all transfers in an e-mail. Returns the name of a directory
+    the e-mail should be kept in, or None if it's no longer needed. Raises
+    OSError if a ping failed and the e-mail should be retried."""
+    entries = find_entries_in_email(email.message_from_bytes(content))
+    if not entries:
+        return "ignored"
+    destination = None
+    ping_error = None
+    for entry in entries:
         try:
-            handle_entry(entry, rules)
-            with state:
-                state.execute("INSERT INTO handled VALUES (?, ?)", key)
-        except (ValueError, OSError):
-            LOGGER.exception("could not handle transfer %r", key)
-            success = False
-    return success
+            rule = find_rule(parse_transfer(entry), rules)
+            if rule:
+                ping(rule.ping_url)
+                LOGGER.info("pinged %s", rule.name)
+        except ValueError:
+            LOGGER.exception("could not handle a transfer")
+            destination = "failed"
+        except OSError as error:
+            LOGGER.error("ping failed: %s", error)
+            ping_error = error
+    if ping_error:
+        raise ping_error
+    return destination
 
 
-def run(config: dict[str, T.Any]) -> bool:
-    """Checks the mailbox once. Returns False if anything failed."""
-    rules = [
-        Rule(**{**rule, "amount": Decimal(str(rule["amount"]))})
-        for rule in config["rules"]
-    ]
+def process(spool: pathlib.Path, rules: list[Rule]) -> bool:
+    """Processes all stored e-mails. Returns False if anything failed."""
     success = True
-    with contextlib.closing(sqlite3.connect(config["state_path"])) as state:
-        state.execute(
-            "CREATE TABLE IF NOT EXISTS handled (message_id TEXT NOT NULL,"
-            " position INTEGER NOT NULL, PRIMARY KEY (message_id, position))"
-        )
-        for msg in fetch_recent_emails(config["imap"]):
-            success = handle_email(msg, rules, state) and success
+    for path in sorted((spool / "new").iterdir()):
+        try:
+            destination = process_email(path.read_bytes(), rules)
+        except OSError:
+            success = False
+            if time.time() - path.stat().st_mtime < MAX_RETRY_SECONDS:
+                continue
+            destination = "failed"
+        if destination:
+            LOGGER.warning("moving %s to %s", path.name, destination)
+            path.rename(spool / destination / path.name)
+            success = success and destination != "failed"
+        else:
+            path.unlink()
     return success
+
+
+def load_rules(config_path: str) -> list[Rule]:
+    """Loads rules from a TOML file."""
+    with open(config_path, "rb") as config_file:
+        config = tomllib.load(config_file)
+    return [
+        Rule(**{**rule, "amount": Decimal(str(rule["amount"]))})
+        for rule in config.get("rules", [])
+    ]
 
 
 def main() -> None:
-    """Loads the configuration and checks the mailbox once."""
+    """Runs the command given in the arguments."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--config", required=True)
+    parser.add_argument("--spool", required=True, type=pathlib.Path)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("receive")
+    commands.add_parser("process").add_argument("--config", required=True)
     args = parser.parse_args()
-    logging.basicConfig(level="INFO")
-    with open(args.config, "rb") as config_file:
-        config = tomllib.load(config_file)
-    sys.exit(0 if run(config) else 1)
+    logging.basicConfig(level="INFO", format="%(levelname)s: %(message)s")
+    if args.command == "receive":
+        receive(args.spool, sys.stdin.buffer.read())
+    elif not process(args.spool, load_rules(args.config)):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

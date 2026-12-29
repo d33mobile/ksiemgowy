@@ -1,0 +1,12 @@
+[Unit]
+Description=Fail if a newer chasquid release is available
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# May set PING_URL, which is only pinged while chasquid is up to date.
+EnvironmentFile=-/etc/transfer_pinger/update-check.env
+ExecStart=/usr/local/bin/chasquid-update-check
+DynamicUser=true
+ProtectHome=true

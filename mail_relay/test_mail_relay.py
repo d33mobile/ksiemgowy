@@ -65,10 +65,11 @@ class MailRelayTestCase(unittest.TestCase):
         )
         return HEADERS + inner.as_bytes()
 
-    def run_main(self, content: bytes) -> None:
+    def run_main(self, content: bytes, *args: str) -> None:
         argv = ["mail_relay", "--to=out@example.net"]
         argv.append(f"--accounts={self.accounts}")
         argv.append(f"--failed-dir={self.failed_dir}")
+        argv.extend(args)
         stdin = unittest.mock.Mock(buffer=io.BytesIO(content))
         with (
             unittest.mock.patch("sys.argv", argv),
@@ -159,6 +160,26 @@ class MailRelayTestCase(unittest.TestCase):
         self.sendmail.side_effect = OSError
         content = self.make_email(FROM_FRIEND)
         self.run_main(content)
+        self.assertEqual(self.failed(), [content])
+
+    def test_every_email_is_archived_unchanged(self) -> None:
+        archive = self.failed_dir.parent / "archive"
+        archive.mkdir()
+        contents = [
+            self.make_email(FROM_FRIEND, TO_STRANGER),
+            self.make_email(CARD).replace(b"\r\n", b"\n"),
+            b"From: x@example.com\r\n\r\nnot from mBank \xff",
+        ]
+        for content in contents:
+            self.run_main(content, f"--archive-dir={archive}")
+        paths = list(archive.glob("*.eml"))
+        self.assertCountEqual([p.read_bytes() for p in paths], contents)
+        self.sendmail.assert_called_once()
+        self.assertEqual(self.failed(), contents[2:])
+
+    def test_email_is_kept_if_archiving_fails(self) -> None:
+        content = self.make_email(FROM_FRIEND)
+        self.run_main(content, "--archive-dir=/nonexistent")
         self.assertEqual(self.failed(), [content])
 
     def test_short_account_numbers_are_rejected(self) -> None:

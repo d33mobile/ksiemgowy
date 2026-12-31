@@ -18,10 +18,14 @@ chasquid forwards to the final recipient, retrying if needed:
 F lists full, 26-digit account numbers, one per line. chasquid does not retry
 a failed pipe, so e-mails that were rejected or not fully understood are
 stored in D.
+
+With --archive-dir=A every received e-mail is also stored in A, unchanged and
+with nothing removed, as TIME-RANDOM.eml. Nothing is ever deleted from there.
 """  # noqa: E501
 
 import argparse
 import dataclasses
+import datetime
 import email
 import email.message
 import email.policy
@@ -211,25 +215,37 @@ def relay(content: bytes, args: argparse.Namespace) -> None:
         raise ValueError(f"{unknown} transfers in an unknown format")
 
 
+def store(content: bytes, directory: pathlib.Path) -> None:
+    """Stores an unchanged e-mail, in a file named after the current time."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    with tempfile.NamedTemporaryFile(
+        dir=directory,
+        prefix=now.strftime("%Y%m%dT%H%M%SZ-"),
+        suffix=".eml",
+        delete=False,
+    ) as output:
+        output.write(content)
+
+
 def main() -> None:
     """Relays an e-mail from stdin, storing it if that fails."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--to", required=True)
     parser.add_argument("--accounts", required=True, type=pathlib.Path)
     parser.add_argument("--failed-dir", required=True, type=pathlib.Path)
+    parser.add_argument("--archive-dir", type=pathlib.Path)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=25)
     args = parser.parse_args()
 
     content = sys.stdin.buffer.read()
     try:
+        if args.archive_dir:
+            store(content, args.archive_dir)
         relay(content, args)
     except Exception:  # whatever happened, the e-mail must not be lost
         traceback.print_exc()
-        with tempfile.NamedTemporaryFile(
-            dir=args.failed_dir, suffix=".eml", delete=False
-        ) as output:
-            output.write(content)
+        store(content, args.failed_dir)
 
 
 if __name__ == "__main__":
